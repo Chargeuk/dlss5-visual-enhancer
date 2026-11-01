@@ -68,6 +68,16 @@ video/Live processing, GPU/RAM paths and overlapped batch processing are retaine
 Our image iteration control and PNG/default versus Do not save choices remain.
 GUI previews can use Gradio's cache; VTS memory API responses bypass it.
 
+## Reliability backports
+
+Selected reliability changes improve session log ownership and shutdown,
+bound file-video timestamp probing, and verify exported frame count, dimensions,
+cadence, bit depth and HDR signaling. Resetting global settings now refreshes
+the image and video previews after a successful reset. The VTS transport remains
+unchanged. Direct sRGB handling, native interpolation changes and batch-cache
+work are deferred. The current worker has no explicit sRGB mode, so no direct
+sRGB runtime change is included.
+
 ## Setup and verification
 
 Copy `bin/` from the upstream v8.0 portable release into the source checkout,

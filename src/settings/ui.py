@@ -823,8 +823,9 @@ def bind_settings_events(settings_tab, image_tab, video_tab, frame_tab, live_tab
         queue=False,
     )
     reset_outputs = [*outputs, image_tab.status, video_tab.status, frame_tab.status, upscale_tab.video.status, upscale_tab.image.status]
-    image_tab.reset.click(reset_saved_settings, outputs=reset_outputs, queue=False)
-    video_tab.reset.click(reset_saved_settings, outputs=reset_outputs, queue=False)
-    frame_tab.reset.click(reset_saved_settings, outputs=reset_outputs, queue=False)
-    upscale_tab.video.reset.click(reset_saved_settings, outputs=reset_outputs, queue=False)
-    upscale_tab.image.reset.click(reset_saved_settings, outputs=reset_outputs, queue=False)
+    # Every reset restores the shared neural controls, including resets clicked
+    # in another workflow. Refresh both prepared previews after it succeeds.
+    for tab in (image_tab, video_tab, frame_tab, upscale_tab.video, upscale_tab.image):
+        reset = tab.reset.click(reset_saved_settings, outputs=reset_outputs, queue=False)
+        image_tab.refresh_realtime_preview_after(reset)
+        video_tab.refresh_realtime_preview_after(reset)

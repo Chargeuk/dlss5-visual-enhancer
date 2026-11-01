@@ -286,6 +286,7 @@ class VideoTab:
     input_path: object = None
     output_path: object = None
     job_state: object = None
+    refresh_realtime_preview_after: object = None
 
     @property
     def render_inputs(self) -> list[object]:
@@ -379,7 +380,7 @@ def build_video_tab(settings: UISettings, gpu_mode_state: object, mask_state: ob
 
 
 def bind_video_events(tab: VideoTab) -> None:
-    bind_batch_ui(
+    tab.refresh_realtime_preview_after = bind_batch_ui(
         tab, render_video_batch, kind="video", preview_mode=update_video_preview_mode,
         archive_prefix="DLSS5_VIDEO_BATCH",
         preview_actions=[(tab.preview_frame, preview_one_frame), (tab.preview, preview_video)],
