@@ -7,6 +7,7 @@ small ``.err`` file only on failure (see :func:`fail`).
 """
 from __future__ import annotations
 
+import atexit
 import io
 import re
 import threading
@@ -22,6 +23,26 @@ _session_path: Path | None = None
 MAX_MSG = 300
 MAX_TAIL = 500
 RETENTION_DAYS = 14
+
+
+def _close_handle() -> None:
+    """Release the owned log without logging or creating a new session."""
+    global _handle
+    with _lock:
+        handle, _handle = _handle, None
+        if handle is not None:
+            try:
+                handle.flush()
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    handle.close()
+                except (OSError, ValueError):
+                    pass
+
+
+atexit.register(_close_handle)
 
 
 def _compact(text: object, limit: int) -> str:
@@ -61,8 +82,9 @@ def init_session() -> Path:
         LOGS.mkdir(parents=True, exist_ok=True)
         sweep_old_sessions()
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        _session_path = LOGS / f"app-{stamp}.log"
-        _handle = open(_session_path, "a", encoding="utf-8", errors="replace")
+        path = LOGS / f"app-{stamp}.log"
+        _handle = open(path, "a", encoding="utf-8", errors="replace")
+        _session_path = path
         try:
             (_session_path.with_name("latest.txt")).write_text(
                 _session_path.name, encoding="utf-8"
@@ -81,17 +103,20 @@ def session_path() -> str:
 
 
 def _write(level: str, tag: str, msg: str) -> None:
-    global _handle
     line = f"[{time.strftime('%H:%M:%S')}] {level} {tag}: {msg}\n"
     with _lock:
         handle = _handle
     if handle is None:
         try:
-            handle = open(init_session(), "a", encoding="utf-8", errors="replace")
+            # init_session owns the only handle; opening its path again leaks
+            # the first handle whenever a log call initializes the session.
+            init_session()
         except OSError:
             return
         with _lock:
-            _handle = handle
+            handle = _handle
+        if handle is None:
+            return
     try:
         with _lock:
             handle.write(line)
