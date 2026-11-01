@@ -117,7 +117,9 @@ def convert_video_cuda_nvenc(
     try:
         _check_cancel(controller)
         probe_started = time.perf_counter()
-        metadata = ffmpeg.probe_video(source, count_mode="metadata", controller=controller)
+        metadata = ffmpeg.probe_video(
+            source, count_mode="metadata", inspect_timestamps=True, controller=controller
+        )
         timings["probe_seconds"] = time.perf_counter() - probe_started
         declared_frames = int(metadata.get("frames") or 0)
         estimated_frames = declared_frames or max(
@@ -407,15 +409,12 @@ def convert_video_cuda_nvenc(
         verified = ffmpeg.probe_video(
             output_file.temporary, count_mode="metadata", controller=controller
         )
-        if (int(verified["width"]), int(verified["height"])) != (output_width, output_height):
-            raise RuntimeError("Saved output dimensions do not match the neural dimensions.")
-        declared_output = int(verified.get("frames") or 0)
-        if declared_output and declared_output != delivered:
-            raise RuntimeError(
-                f"Output container reports {declared_output} frames instead of {delivered}."
-            )
-        if effective_hdr and (not verified.get("hdr") or verified.get("color_space") != "bt2020nc"):
-            raise RuntimeError("Saved HDR output did not retain BT.2020 HDR signaling.")
+        ffmpeg.validate_video_output(
+            verified, width=output_width, height=output_height, frames=delivered,
+            rate=metadata["rate"] if metadata["cfr"] else None,
+            minimum_depth=10 if effective_hdr else 8,
+            hdr_metadata=metadata if effective_hdr else None, allow_missing_count=True,
+        )
 
         status = session.structured_status()
         decode_backend = "+".join(sorted(decode_backends)) or "unknown"

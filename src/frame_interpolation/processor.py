@@ -261,7 +261,9 @@ def interpolate_video(
         performance = {}
         try:
             probe_started = time.perf_counter()
-            metadata = ffmpeg.probe_video(source, count_mode="metadata")
+            metadata = ffmpeg.probe_video(
+                source, count_mode="metadata", inspect_timestamps=True, controller=controller
+            )
             is_preview = options.preview_seconds is not None
             compat_preview = is_preview and bool(getattr(options, "preview_compat", True))
             effective_hdr = (
@@ -285,7 +287,7 @@ def interpolate_video(
             cfr = bool(metadata.get("cfr", True))
             frames = int(metadata["frames"])
             if frames <= 0:
-                frames = int(ffmpeg.probe_video(source, count_mode="exact")["frames"])
+                frames = int(ffmpeg.probe_video(source, count_mode="exact", controller=controller)["frames"])
             full_duration = _duration_fraction(
                 metadata, source_rate, frames, cfr=cfr
             )
@@ -452,10 +454,11 @@ def interpolate_video(
             verified = ffmpeg.probe_video(output_file.temporary, count_mode="packets", controller=controller)
             if int(verified["frames"]) != output_count:
                 verified = ffmpeg.probe_video(output_file.temporary, count_mode="exact", controller=controller)
-            if int(verified["frames"]) != output_count:
-                raise RuntimeError(
-                    f"Output verification found {verified['frames']} frames; expected {output_count}."
-                )
+            ffmpeg.validate_video_output(
+                verified, width=int(metadata["width"]), height=int(metadata["height"]),
+                frames=output_count, hdr_metadata=hdr_metadata,
+                minimum_depth=10 if effective_hdr or selected_codec == "ProRes Proxy" else 8,
+            )
             if Fraction(verified["rate"]) != options.target_rate:
                 raise RuntimeError(
                     f"Output verification found {verified['rate']} FPS; expected {options.target_rate}."

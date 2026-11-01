@@ -79,9 +79,42 @@ def _positive_count(value: object) -> int:
         return 0
 
 
+def _sampled_packet_timeline_is_cfr(
+    path: str | os.PathLike[str], time_base: Fraction,
+    controller: JobController | None,
+) -> bool:
+    """Inspect at most 128 packet headers, sorting PTS to allow B-frame reorder."""
+    data = _run_json([
+        str(FFPROBE), "-v", "error", "-select_streams", "v:0",
+        "-read_intervals", "%+#128", "-show_packets", "-show_entries",
+        "packet=pts", "-of", "json", str(path),
+    ], controller=controller)
+    packets = data.get("packets") or []
+    try:
+        timestamps = sorted(int(packet["pts"]) for packet in packets)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    deltas = [b - a for a, b in zip(timestamps, timestamps[1:])]
+    # Short, incomplete or duplicate timelines cannot establish a safe CFR fast
+    # path. A one-tick spread is normal for quantized fractional frame rates.
+    if len(deltas) < 2 or min(deltas) <= 0:
+        return False
+    tolerance_ticks = max(1, round(Fraction(1, 1000000) / time_base))
+    return max(deltas) - min(deltas) <= tolerance_ticks
+
+
+def _positive_fraction(value: object) -> Fraction | None:
+    try:
+        number = Fraction(str(value))
+    except (ValueError, ZeroDivisionError):
+        return None
+    return number if number > 0 else None
+
+
 def probe_video(
     path: str | os.PathLike[str], *, count_mode: str = "exact",
     strict_decode: bool = False, controller: JobController | None = None,
+    inspect_timestamps: bool = False,
 ) -> dict:
     """Probe video metadata, optionally counting decoded frames or packets.
 
@@ -89,6 +122,8 @@ def probe_video(
     Conversion paths use metadata first and pay for exact counting only as fallback.
     Strict decoding rejects decoder errors and unavailable decoded counts, even
     when ffprobe exits successfully or the container declares a positive count.
+    Timestamp inspection opts into bounded cadence checking; uncertain timelines
+    use the conservative VFR path without changing the public default.
     """
     if count_mode not in {"metadata", "exact", "packets"}:
         raise ValueError(f"Unknown video count mode: {count_mode!r}.")
@@ -108,7 +143,7 @@ def probe_video(
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=index,codec_name,width,height,avg_frame_rate,r_frame_rate,time_base,duration,nb_frames,nb_read_frames,nb_read_packets,color_range,color_primaries,color_transfer,color_space:stream_tags=rotate:stream_side_data=rotation",
+            "stream=index,codec_name,pix_fmt,bits_per_raw_sample,width,height,avg_frame_rate,r_frame_rate,time_base,duration,nb_frames,nb_read_frames,nb_read_packets,color_range,color_primaries,color_transfer,color_space:stream_tags=rotate:stream_side_data=rotation",
             "-show_entries",
             "format=duration,format_name",
             "-of",
@@ -142,21 +177,26 @@ def probe_video(
         frame_count_source = "metadata" if frames > 0 else "unavailable"
     if count_mode == "exact" and frames <= 0:
         raise ValueError("Could not determine an exact frame count for this video.")
-    average_rate_text = stream.get("avg_frame_rate") or "0/0"
-    nominal_rate_text = stream.get("r_frame_rate") or "0/0"
-    rate_text = average_rate_text if average_rate_text != "0/0" else nominal_rate_text
-    if rate_text == "0/0":
-        rate_text = "30/1"
-    rate = Fraction(rate_text) if rate_text != "0/0" else Fraction(30, 1)
-    nominal_rate = (
-        Fraction(nominal_rate_text)
-        if nominal_rate_text != "0/0"
-        else rate
-    )
+    average_rate = _positive_fraction(stream.get("avg_frame_rate"))
+    declared_nominal_rate = _positive_fraction(stream.get("r_frame_rate"))
+    rate = average_rate or declared_nominal_rate or Fraction(30, 1)
+    nominal_rate = declared_nominal_rate or rate
+    declared_time_base = _positive_fraction(stream.get("time_base"))
+    time_base = declared_time_base or Fraction(1, 1000)
+    cfr = rate == nominal_rate
+    if inspect_timestamps:
+        cfr = bool(cfr and average_rate and declared_nominal_rate and declared_time_base)
+        if cfr:
+            cfr = _sampled_packet_timeline_is_cfr(path, time_base, controller)
     transfer = stream.get("color_transfer") or "unknown"
     primaries = stream.get("color_primaries") or "unknown"
     color_space = stream.get("color_space") or "unknown"
     color_range = stream.get("color_range") or "unknown"
+    pixel_format = stream.get("pix_fmt") or "unknown"
+    try:
+        depth = max(component.bits for component in av.VideoFormat(pixel_format).components)
+    except (ValueError, TypeError):
+        depth = _positive_count(stream.get("bits_per_raw_sample")) or 8
     format_duration = _positive_float((data.get("format") or {}).get("duration"))
     stream_duration = _positive_float(stream.get("duration"))
     return {
@@ -170,12 +210,14 @@ def probe_video(
         "fps": float(rate),
         "rate": rate,
         "nominal_rate": nominal_rate,
-        "cfr": rate == nominal_rate,
-        "time_base": Fraction(stream.get("time_base") or "1/1000"),
+        "cfr": cfr,
+        "time_base": time_base,
         "duration": format_duration or stream_duration,
         "video_duration": stream_duration or format_duration,
         "video_stream_duration": stream_duration,
         "codec": stream.get("codec_name") or "unknown",
+        "pixel_format": pixel_format,
+        "depth": depth,
         "format": (data.get("format") or {}).get("format_name") or "unknown",
         "color_transfer": transfer,
         "color_primaries": primaries,

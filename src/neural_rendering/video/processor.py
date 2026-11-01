@@ -162,7 +162,9 @@ def convert_video(
 
         try:
             stage_started = time.perf_counter()
-            metadata = ffmpeg.probe_video(source, count_mode="metadata", controller=controller)
+            metadata = ffmpeg.probe_video(
+                source, count_mode="metadata", inspect_timestamps=True, controller=controller
+            )
             color_space = str(metadata.get("color_space") or "").casefold()
             color_matrix = 2 if "2020" in color_space else (
                 0 if color_space in {"bt470bg", "smpte170m", "smpte240m", "fcc"} else 1
@@ -756,19 +758,12 @@ def convert_video(
             frame_accounting["output_verification"] = (
                 "container_frame_count" if declared_output_frames else "pipeline_accounting"
             )
-            if declared_output_frames and declared_output_frames != delivered:
-                raise RuntimeError(
-                    f"Output container reports {declared_output_frames} frames instead of "
-                    f"{delivered}."
-                )
-            if (verified["width"], verified["height"]) != (
-                output_width,
-                output_height,
-            ):
-                raise RuntimeError(
-                    f"Output verification found {verified['width']}×{verified['height']} "
-                    f"instead of {output_width}×{output_height}."
-                )
+            ffmpeg.validate_video_output(
+                verified, width=output_width, height=output_height, frames=delivered,
+                rate=metadata["rate"] if metadata["cfr"] else None,
+                minimum_depth=10 if effective_hdr or (not compat_preview and options.codec == "ProRes Proxy") else 8,
+                hdr_metadata=hdr_metadata, allow_missing_count=True,
+            )
             timings["verification_seconds"] = time.perf_counter() - verify_started
 
             elapsed = time.perf_counter() - started

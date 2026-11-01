@@ -13,6 +13,7 @@ from .preview import (
     resolve_final_preview, resolve_preview_codec, wants_compat_preview,
 )
 from .probe import preview_frame_count, probe_video
+from .validation import validate_video_output
 
 __all__ = [
     "AUTO_BITRATE_DIVISORS", "CODEC_CHOICES", "DEFAULT_PREVIEW_ENCODING",
@@ -22,5 +23,5 @@ __all__ = [
     "normalize_preview_encoding", "prepare_mux_comment", "preview_frame_count", "probe_nvenc_codecs",
     "probe_video", "resolve_encoding_quality", "resolve_final_preview",
     "resolve_preview_codec", "resolve_video_gpu", "start_encoder",
-    "validate_codec_container", "verify_mux_comment", "wants_compat_preview",
+    "validate_codec_container", "validate_video_output", "verify_mux_comment", "wants_compat_preview",
 ]

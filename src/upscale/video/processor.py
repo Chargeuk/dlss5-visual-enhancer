@@ -95,6 +95,7 @@ def _process(source, options, progress, output_dir, controller, capabilities):
             raw.pix_fmt = {1: "rgba", 2: "gbrp10le", 3: "gbrpf32le"}[session.output_format]
             raw.time_base = tb; raw.codec_context.time_base = tb
             first_time, last_pts, stopped_early = None, None, False
+            cfr = True
             eval_seconds = 0.0
             timestamps_fallback = 0
             estimated = max(1, meta["frames"] or math.ceil(meta["duration"] * float(meta["rate"])))
@@ -119,6 +120,8 @@ def _process(source, options, progress, output_dir, controller, capabilities):
                     break
                 if last_pts is not None and pts <= last_pts:
                     raise ValueError("Source timestamps are not strictly increasing; refusing to drop or duplicate frames.")
+                if last_pts is not None and abs((pts - last_pts) * tb - 1 / meta["rate"]) > tb:
+                    cfr = False
                 if (frame.width, frame.height) != (width, height):
                     raise ValueError("Source dimensions changed during decoding.")
                 t0 = time.monotonic()
@@ -157,14 +160,13 @@ def _process(source, options, progress, output_dir, controller, capabilities):
             verified = ffmpeg.probe_video(destination_file.temporary, count_mode="packets", controller=controller)
             if verified["frames"] != delivered:
                 verified = ffmpeg.probe_video(destination_file.temporary, count_mode="exact", strict_decode=True, controller=controller)
-            if verified["frames"] != delivered or (verified["width"], verified["height"]) != (ow, oh):
-                raise RuntimeError("Saved output does not match processed frame count or dimensions.")
-            saved = inspect_video(destination_file.temporary, controller)
-            if options.hdr_enabled and (saved["depth"] < 10 or not saved["hdr"] or
-                                       saved["stream"].get("color_primaries") != "bt2020" or saved["stream"].get("color_space") != "bt2020nc"):
-                raise RuntimeError("Saved file failed HDR color and bit-depth verification.")
-            if not options.hdr_enabled and saved["hdr"]:
-                raise RuntimeError("SDR output unexpectedly contains HDR signaling.")
+            # Reuse the count probe's color/depth fields instead of probing the
+            # same export again. Only regular decoded clocks have a fixed FPS.
+            ffmpeg.validate_video_output(
+                verified, width=ow, height=oh, frames=delivered,
+                rate=meta["rate"] if cfr else None, hdr_metadata=colors,
+                minimum_depth=10 if ten_bit or options.codec == "ProRes Proxy" else 8,
+            )
             check_cancel()
             elapsed = time.monotonic() - started
             app_log.info(
