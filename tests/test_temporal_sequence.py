@@ -119,6 +119,23 @@ class ProcessingTests(unittest.TestCase):
             stream.push(png((20,20,20,180)),0)
         stream.close()
 
+    def test_vsr_output_conversion_restores_alpha_and_bypasses_without_vsr(self):
+        stream=module.EnhancementSequence(self.setup,JobController()); stream.open()
+        rgba=stream.decode_prepare(png((20,20,20,180)))
+        packed=stream.pack_prepared(rgba,0)
+        value=stream.run_vsr(packed,0)
+        restored,guide=stream.unpack_vsr(value,0)
+        self.assertEqual(restored.shape,(144,192,4))
+        self.assertTrue(np.all(restored[...,3]==180))
+        self.assertTrue(guide.reset)
+        stream.push_pixels_unpacked((restored,guide),0)
+        stream.close()
+        setup=dict(self.setup,target_width=128,target_height=96,frame_count=1)
+        stream=module.EnhancementSequence(setup,JobController()); stream.open()
+        with patch.object(module,'worker_to_srgb',side_effect=AssertionError('unexpected VSR conversion')):
+            stream.push(png((20,20,20,180)),0)
+        stream.close()
+
     def test_neural_only_skips_vsr_and_new_sequence_starts_fresh(self):
         for _ in range(2):
             setup=dict(self.setup,target_width=128,target_height=96,frame_count=1)
@@ -154,6 +171,8 @@ class FakeSequence:
     def decode_prepare(self,data): return data
     def pack_prepared(self,data,index): return data
     def run_vsr(self,data,index): return data
+    def unpack_vsr(self,data,index): return data
+    def push_unpacked(self,data,index): return self.push_vsr(data,index)
     def push_vsr(self,data,index): return self.push_packed(data,index)
     def push_packed(self,data,index): return self.push(data,index)
     def close_without_vsr(self,**kwargs): self.close(**kwargs)
@@ -414,6 +433,39 @@ class SocketTests(unittest.TestCase):
             finally: OwnerSequence.release.set()
         self.assertEqual(len(OwnerSequence.owner_threads),4)
         self.assertEqual(len(set(OwnerSequence.owner_threads)),1)
+
+    def test_ordered_vsr_output_conversion_overlaps_downstream(self):
+        class UnpackSequence(FakeSequence):
+            release=threading.Event(); second_unpacked=threading.Event()
+            unpack_threads=[]; process_threads=[]
+            def unpack_vsr(self,data,index):
+                self.unpack_threads.append(threading.get_ident())
+                if index == 1: self.second_unpacked.set()
+                return data
+            def push_unpacked(self,data,index):
+                self.process_threads.append(threading.get_ident())
+                if index == 0:
+                    self.entered.set()
+                    if not self.release.wait(5): raise RuntimeError('test timeout')
+                return self.push(data,index)
+        FakeSequence.instances=[]; UnpackSequence.release.clear(); UnpackSequence.second_unpacked.clear()
+        UnpackSequence.unpack_threads=[]; UnpackSequence.process_threads=[]
+        with patch.object(module,'EnhancementSequence',UnpackSequence):
+            try:
+                with self.connect() as socket:
+                    socket.send_json(dict(self.setup,target_width=192,target_height=144)); socket.receive_json()
+                    self.send_frame(socket,0)
+                    self.assertTrue(UnpackSequence.instances[-1].entered.wait(2))
+                    self.send_frame(socket,1)
+                    self.assertTrue(UnpackSequence.second_unpacked.wait(2))
+                    self.assertEqual(len(set(UnpackSequence.unpack_threads)),1)
+                    self.assertNotEqual(UnpackSequence.unpack_threads[0],UnpackSequence.process_threads[0])
+                    UnpackSequence.release.set()
+                    for index in range(2):
+                        self.assertEqual(socket.receive_json()['index'],index); socket.receive_bytes()
+                    socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
+            finally: UnpackSequence.release.set()
+        self.assertTrue(UnpackSequence.instances[-1].closed.wait(3))
 
     def test_one_output_per_input_same_worker_and_reusable_slot(self):
         for _ in range(2):
