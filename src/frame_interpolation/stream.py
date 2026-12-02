@@ -70,6 +70,8 @@ class InterpolationStream:
         self.sessions = []
         self.stages = []
         self.previous_alpha = None
+        # Standalone callers retain alpha unless the combined consumer explicitly opts out.
+        self.preserve_alpha = setup.get("preserve_alpha", True)
         self.next_index = 0
         self.prepare_index = 0
         self.estimate_index = 0
@@ -192,7 +194,7 @@ class InterpolationStream:
         if index != self.next_index or value.index != index:
             raise ValueError("Input frames must arrive once, in sequence.")
         with self.timings.measure("interpolation_output_assembly") if self.timings else nullcontext():
-            alpha = value.rgba[..., 3].copy()
+            alpha = value.rgba[..., 3].copy() if self.preserve_alpha else None
             return self._assemble_rgba(value.items, value.rgba, alpha, index, value.cut)
 
     def _assemble_rgba(self, items, rgba, alpha, index, cut):
@@ -209,8 +211,9 @@ class InterpolationStream:
                 if timestamp not in generated:
                     raise RuntimeError("DLSS did not return an expected intermediate frame.")
                 pixels = generated[timestamp]
-                pixels[..., 3] = np.rint(self.previous_alpha.astype(np.float32) * (1 - float(fraction))
-                                        + alpha.astype(np.float32) * float(fraction)).astype(np.uint8)
+                if self.preserve_alpha:
+                    pixels[..., 3] = np.rint(self.previous_alpha.astype(np.float32) * (1 - float(fraction))
+                                            + alpha.astype(np.float32) * float(fraction)).astype(np.uint8)
                 outputs.append((dict(type="generated", slot=slot), pixels))
         self.previous_alpha = alpha
         self.next_index += 1

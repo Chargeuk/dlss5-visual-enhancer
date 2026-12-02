@@ -86,6 +86,26 @@ class InterpolationStagesTests(unittest.TestCase):
                             np.testing.assert_array_equal(want, got)
                 self.assertEqual(finished[-1][0].frame.segment, 2)
 
+    def test_rgb_consumer_skips_alpha_without_changing_slots_or_rgb(self):
+        for multiplier in (2, 3, 4, 8):
+            with self.subTest(multiplier=multiplier):
+                rgba_stream, rgb_stream = make_stream(multiplier), make_stream(multiplier)
+                rgb_stream.preserve_alpha = False
+                for index, (rgb, alpha) in enumerate(((10, 20), (20, 80), (200, 100), (30, 180), (40, 240))):
+                    frame = np.full((2, 2, 4), rgb, dtype=np.uint8)
+                    frame[..., 3] = alpha
+                    expected, expected_cut = rgba_stream.push_rgba(frame.copy(), index, force_reset=index == 3)
+                    actual, actual_cut = rgb_stream.push_rgba(frame.copy(), index, force_reset=index == 3)
+                    self.assertEqual((actual_cut, [x[0] for x in actual]),
+                                     (expected_cut, [x[0] for x in expected]))
+                    self.assertIsNone(rgb_stream.previous_alpha)
+                    for (_, want), (_, got) in zip(expected, actual):
+                        if want is None:
+                            self.assertIsNone(got)
+                        else:
+                            np.testing.assert_array_equal(want[..., :3], got[..., :3])
+                self.assertEqual([s.session.calls for s in rgba_stream.stages],
+                                 [s.session.calls for s in rgb_stream.stages])
     def test_stage_rejects_out_of_order_and_wrong_carriers(self):
         stream = make_stream(2)
         frame = np.zeros((2, 2, 4), dtype=np.uint8)

@@ -230,8 +230,15 @@ class DirectOutput:
         assert self.format == 'jpg'
         with ExitStack() as images:
             with (self.timings.measure('direct_prepare') if self.timings is not None else nullcontext()):
-                pixels = rgba if self.channels == 4 else rgba[..., :3]
-                image = images.enter_context(Image.fromarray(pixels))
+                if (self.channels == 3 and rgba.dtype.name == 'uint8' and rgba.ndim == 3
+                        and rgba.shape[2] == 4 and rgba.flags.c_contiguous):
+                    # Pillow maps contiguous RGBA without copying; converting from it
+                    # avoids packing the strided RGB slice into an extra byte buffer.
+                    mapped = images.enter_context(Image.fromarray(rgba))
+                    image = images.enter_context(mapped.convert('RGB'))
+                else:
+                    pixels = rgba if self.channels == 4 else rgba[..., :3]
+                    image = images.enter_context(Image.fromarray(pixels))
                 if image.mode == 'RGBA':
                     jpeg = images.enter_context(Image.new('RGB', image.size, 'white'))
                     with image.getchannel('A') as alpha:

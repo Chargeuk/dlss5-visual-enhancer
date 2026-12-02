@@ -508,7 +508,7 @@ class SocketTests(unittest.TestCase):
                                 self.send_frame(socket,1)
                             self.assertTrue(DecodeSequence.second_decoded.wait(2))
                             self.assertNotEqual(DecodeSequence.decode_threads[0],DecodeSequence.process_threads[0])
-                            self.assertEqual(len(set(DecodeSequence.decode_threads)),1)
+                            self.assertLessEqual(len(set(DecodeSequence.decode_threads)),2)
                             DecodeSequence.release.set()
                             self.assertEqual(socket.receive_json()['type'],'enhanced')
                             socket.receive_bytes()
@@ -525,6 +525,47 @@ class SocketTests(unittest.TestCase):
                     self.assertEqual(ObservedBudget.instances[-1].frames,0)
                     self.assertLessEqual(ObservedBudget.instances[-1].peak_frames,2)
 
+    def test_parallel_decode_finishes_out_of_order_but_emits_in_order(self):
+        class ParallelDecode(FakeSequence):
+            first_entered = threading.Event()
+            second_done = threading.Event()
+            release = threading.Event()
+            lock = threading.Lock()
+            calls = 0
+            def decode_prepare(self, data):
+                with self.lock:
+                    type(self).calls += 1
+                    call = type(self).calls
+                if call == 1:
+                    self.first_entered.set()
+                    if not self.release.wait(5):
+                        raise RuntimeError('test timeout')
+                else:
+                    self.second_done.set()
+                return data
+        class ObservedBudget(module._FrameBudget):
+            instances = []
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.instances.append(self)
+        with patch.object(module, 'EnhancementSequence', ParallelDecode), \
+             patch.object(module, '_FrameBudget', ObservedBudget):
+            try:
+                with self.connect() as socket:
+                    socket.send_json(self.setup); socket.receive_json()
+                    self.send_frame(socket, 0)
+                    self.assertTrue(ParallelDecode.first_entered.wait(2))
+                    self.send_frame(socket, 1)
+                    self.assertTrue(ParallelDecode.second_done.wait(2))
+                    ParallelDecode.release.set()
+                    for index in range(2):
+                        self.assertEqual(socket.receive_json()['index'], index)
+                        socket.receive_bytes()
+                    socket.send_json(dict(type='end'))
+                    self.assertEqual(socket.receive_json()['type'], 'done')
+            finally:
+                ParallelDecode.release.set()
+            self.assertEqual(ObservedBudget.instances[-1].frames, 0)
     def test_ordered_packing_overlaps_blocked_native_processing(self):
         class PackSequence(FakeSequence):
             release=threading.Event(); second_packed=threading.Event()

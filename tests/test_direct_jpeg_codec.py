@@ -76,5 +76,28 @@ class DirectJpegCodecTests(unittest.TestCase):
                         writer.close(success=True)
 
 
+    def test_noncontiguous_and_contiguous_rgb_match_legacy_with_alpha(self):
+        data = np.arange(4 * 5 * 4, dtype=np.uint8).reshape(4, 5, 4)
+        for rgba in (data, data[:, ::2], data[::-1]):
+            for channels in (3, 4):
+                with self.subTest(strides=rgba.strides, channels=channels):
+                    writer = object.__new__(DirectOutput)
+                    writer.channels, writer.format, writer.prefix = channels, 'jpg', 'frame'
+                    writer.start, writer.quality, writer.tail, writer.timings = 0, 85, {0}, None
+                    files = writer.prepare_jpeg(0, rgba)
+                    with Image.fromarray(rgba if channels == 4 else rgba[..., :3]) as original:
+                        with io.BytesIO() as png:
+                            original.save(png, format='PNG', compress_level=1)
+                            self.assertEqual(files[0][1], png.getvalue())
+                        with Image.new('RGB', original.size, 'white') as legacy:
+                            if channels == 4:
+                                with original.getchannel('A') as alpha:
+                                    legacy.paste(original, mask=alpha)
+                            else:
+                                legacy.paste(original)
+                            with io.BytesIO() as jpeg:
+                                legacy.save(jpeg, format='JPEG', quality=85, optimize=True)
+                                self.assertEqual(files[1][1], jpeg.getvalue())
+
 if __name__ == '__main__':
     unittest.main()

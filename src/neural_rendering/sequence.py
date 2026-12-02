@@ -35,7 +35,7 @@ from ..frame_interpolation.guides import Guide, PreparedGuide, EstimatedGuide
 
 CHUNK_BYTES = 256 * 1024
 IDLE_TIMEOUT = 120
-_DIRECT_JPEG_WORKERS = 2
+_DIRECT_JPEG_WORKERS = 3
 _DIRECT_JPEG_WINDOW = 4
 NEURAL_PARAMETERS = {
     "nr_passes", "nr_style", "nr_intensity", "local_tone_strength",
@@ -461,7 +461,7 @@ class EnhancementSequence:
         return self.push_pixels_prepared(self.decode_prepare(encoded), index)
 
     def decode_prepare(self, encoded):
-        """Decode on the single ordered CPU worker without changing temporal state."""
+        """Decode without changing temporal state; ordered handoff happens separately."""
         if self.controller.cancel.is_set():
             raise Cancelled("Sequence stopped.")
         mode = "RGBA" if self.setup["channels"] == 4 else "RGB"
@@ -522,7 +522,10 @@ class EnhancementSequence:
         rgba, guide, alpha, worker_output = value
         if worker_output is not None:
             with self.timings.measure("vsr_convert"):
-                rgba = worker_to_srgb(worker_output, *self.target, alpha)
+                if type(worker_output) is bytearray:
+                    rgba = worker_to_srgb(worker_output, *self.target, alpha, in_place=True)
+                else:
+                    rgba = worker_to_srgb(worker_output, *self.target, alpha)
         return rgba, guide
 
     def push_pixels_vsr(self, value, index):
@@ -731,7 +734,8 @@ class CombinedEnhancementSequence(EnhancementSequence):
         if self.setup.get("enable_frame_interpolation", False) and self.setup["frame_count"] > 1:
             self.interpolation = InterpolationStream(dict(width=self.target[0], height=self.target[1],
                 frame_count=self.setup["frame_count"], multiplier=self.setup.get("interpolation_multiplier", 2),
-                gpu_interpolation_motion=self.setup.get("gpu_interpolation_motion", False)),
+                gpu_interpolation_motion=self.setup.get("gpu_interpolation_motion", False),
+                preserve_alpha=self.setup["channels"] == 4),
                 self.controller)
             self.interpolation.open()
             self.interpolation.timings = self.timings
@@ -948,7 +952,7 @@ async def enhancement_socket(websocket: WebSocket):
         async def run(function, *args, owner=None):
             return await asyncio.get_running_loop().run_in_executor(owner or executor, function, *args)
 
-        async def stage_frames(source, producer, destination, function, owner, *, wait_open=False, measure_input_wait=False):
+        async def stage_frames(source, producer, destination, function, owner, *, wait_open=False):
             """One ordered worker and one whole-origin credit per queue item."""
             owned = False
             work = None
@@ -956,13 +960,10 @@ async def enhancement_socket(websocket: WebSocket):
                 if wait_open:
                     await opened.wait()
                 while True:
-                    wait_started = time.perf_counter() if measure_input_wait else None
                     item = await next_item(source, producer)
                     if item is None:
                         await destination.put(None)
                         return
-                    if measure_input_wait:
-                        timing.record("input_wait", time.perf_counter() - wait_started)
                     index, value = item
                     del item
                     owned = True
@@ -990,6 +991,69 @@ async def enhancement_socket(websocket: WebSocket):
             finally:
                 if owned:
                     budget.release()
+
+        async def decode_frames():
+            """Decode at most two origins concurrently and hand them off in order."""
+            pending = deque()
+            incoming_task = None
+            ended = False
+            try:
+                while pending or not ended:
+                    if not ended and len(pending) < 2 and incoming_task is None:
+                        async def receive_one():
+                            started = time.perf_counter()
+                            item = await next_item(incoming, receiver)
+                            if item is not None:
+                                timing.record("input_wait", time.perf_counter() - started)
+                            return item
+                        incoming_task = asyncio.create_task(receive_one())
+                    waiting = ([incoming_task] if incoming_task is not None else [])
+                    if pending:
+                        waiting.append(pending[0][1])
+                    done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                    if incoming_task is not None and incoming_task in done:
+                        item = incoming_task.result()
+                        incoming_task = None
+                        if item is None:
+                            ended = True
+                        else:
+                            index, value = item
+                            # The pending entry owns this origin until its ordered handoff.
+                            try:
+                                future = asyncio.get_running_loop().run_in_executor(cpu_executor, stream.decode_prepare, value)
+                            except BaseException:
+                                budget.release()
+                                raise
+                            pending.append((index, future))
+                            del item, value
+                    if pending and pending[0][1].done():
+                        index, future = pending[0]
+                        result = future.result()
+                        await prepared.put((index, result))
+                        pending.popleft()
+                        del result, future
+                await prepared.put(None)
+            except BaseException as exc:
+                if not isinstance(exc, asyncio.CancelledError) and not any(exc is prior for prior in failures):
+                    failures.append(exc)
+                controller.stop()
+                raise
+            finally:
+                # Futures keep their inputs alive; settle them before releasing credits.
+                with anyio.CancelScope(shield=True):
+                    if incoming_task is not None:
+                        if not incoming_task.done():
+                            incoming_task.cancel()
+                        try:
+                            item = await incoming_task
+                            if item is not None:
+                                budget.release()
+                        except BaseException:
+                            pass
+                    for _, future in pending:
+                        with suppress(BaseException):
+                            await asyncio.shield(future)
+                        budget.release()
 
         async def encode_frames():
             """Emit each encoded frame as soon as it is ready, keeping one origin credit."""
@@ -1212,7 +1276,7 @@ async def enhancement_socket(websocket: WebSocket):
             timing.stages["queue"] = (1, elapsed, elapsed)
             timing.queue_finished = True
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal")
-            cpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-decode")
+            cpu_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vts-temporal-decode")
             encode_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-encode")
             if direct is not None and direct.format == "jpg":
                 jpeg_executor = ThreadPoolExecutor(max_workers=_DIRECT_JPEG_WORKERS, thread_name_prefix="vts-jpeg-prepare")
@@ -1241,8 +1305,7 @@ async def enhancement_socket(websocket: WebSocket):
                     await asyncio.shield(processing)
                 opened.set()
                 receiver = asyncio.create_task(receive_frames())
-                decoder = asyncio.create_task(stage_frames(incoming, receiver, prepared,
-                    lambda png, index: stream.decode_prepare(png), cpu_executor, measure_input_wait=True))
+                decoder = asyncio.create_task(decode_frames())
                 packer = asyncio.create_task(stage_frames(prepared, decoder, packed_queue,
                     stream.pack_prepared, pack_executor, wait_open=True))
                 vsr_worker = asyncio.create_task(stage_frames(packed_queue, packer, vsr_queue,

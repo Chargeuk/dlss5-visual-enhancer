@@ -291,7 +291,7 @@ class CombinedTests(unittest.TestCase):
         original_record=sequence._SequenceTimings.record
         def record(timings,name,duration):
             if name == 'input_wait':
-                wait_sites.append(any(frame.function == 'stage_frames' for frame in inspect.stack()))
+                wait_sites.append(any(frame.function == 'receive_one' for frame in inspect.stack()))
             return original_record(timings,name,duration)
         with patch.object(sequence.app_log,'info') as log, \
              patch.object(sequence._SequenceTimings,'record',new=record):

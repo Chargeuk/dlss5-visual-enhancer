@@ -50,8 +50,14 @@ def srgb_to_worker(rgba):
     return np.ascontiguousarray(packed)
 
 
-def worker_to_srgb(data, width, height, alpha):
-    rgba = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 4).copy()
+def worker_to_srgb(data, width, height, alpha, *, in_place=False):
+    # The native sequence hands off a fresh bytearray; only its exclusive owner
+    # may opt in to converting that buffer instead of copying the entire frame.
+    if in_place and type(data) is not bytearray:
+        raise TypeError("In-place VSR conversion requires an exclusively owned bytearray.")
+    rgba = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 4)
+    if not in_place:
+        rgba = rgba.copy()
     rgba[..., :3] = _WORKER_TO_SRGB[rgba[..., :3]]
     if alpha is None:
         rgba[..., 3] = 255
