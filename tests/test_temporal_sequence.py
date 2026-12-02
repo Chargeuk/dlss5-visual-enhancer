@@ -149,9 +149,15 @@ class FakeSequence:
         self.closed=threading.Event(); self.entered=threading.Event(); self.threads=[]
         self.instances.append(self)
     def open(self): self.threads.append(threading.get_ident())
+    def open_vsr(self): pass
+    def open_without_vsr(self): self.open()
     def decode_prepare(self,data): return data
     def pack_prepared(self,data,index): return data
+    def run_vsr(self,data,index): return data
+    def push_vsr(self,data,index): return self.push_packed(data,index)
     def push_packed(self,data,index): return self.push(data,index)
+    def close_without_vsr(self,**kwargs): self.close(**kwargs)
+    def close_vsr(self,**kwargs): pass
     def push(self,data,index):
         self.threads.append(threading.get_ident()); self.entered.set()
         if self.fail: raise RuntimeError('test renderer failure')
@@ -372,6 +378,42 @@ class SocketTests(unittest.TestCase):
                     socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
             finally: PackSequence.release.set()
         self.assertTrue(PackSequence.instances[-1].closed.wait(3))
+
+    def test_vsr_open_process_close_share_owner_and_overlap_downstream(self):
+        class OwnerSequence(FakeSequence):
+            release=threading.Event(); second_vsr=threading.Event()
+            owner_threads=[]; process_threads=[]
+            def open_vsr(self): self.owner_threads.append(threading.get_ident())
+            def run_vsr(self,data,index):
+                self.owner_threads.append(threading.get_ident())
+                if index == 1: self.second_vsr.set()
+                return data
+            def push_vsr(self,data,index):
+                self.process_threads.append(threading.get_ident())
+                if index == 0:
+                    self.entered.set()
+                    if not self.release.wait(5): raise RuntimeError('test timeout')
+                return self.push(data,index)
+            def close_vsr(self,**kwargs): self.owner_threads.append(threading.get_ident())
+        FakeSequence.instances=[]; OwnerSequence.release.clear(); OwnerSequence.second_vsr.clear()
+        OwnerSequence.owner_threads=[]; OwnerSequence.process_threads=[]
+        with patch.object(module,'EnhancementSequence',OwnerSequence):
+            try:
+                with self.connect() as socket:
+                    socket.send_json(dict(self.setup,target_width=192,target_height=144)); socket.receive_json()
+                    self.send_frame(socket,0)
+                    self.assertTrue(OwnerSequence.instances[-1].entered.wait(2))
+                    self.send_frame(socket,1)
+                    self.assertTrue(OwnerSequence.second_vsr.wait(2))
+                    self.assertEqual(len(set(OwnerSequence.owner_threads)),1)
+                    self.assertNotEqual(OwnerSequence.owner_threads[0],OwnerSequence.process_threads[0])
+                    OwnerSequence.release.set()
+                    for index in range(2):
+                        self.assertEqual(socket.receive_json()['index'],index); socket.receive_bytes()
+                    socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
+            finally: OwnerSequence.release.set()
+        self.assertEqual(len(OwnerSequence.owner_threads),4)
+        self.assertEqual(len(set(OwnerSequence.owner_threads)),1)
 
     def test_one_output_per_input_same_worker_and_reusable_slot(self):
         for _ in range(2):
