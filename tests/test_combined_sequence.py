@@ -137,7 +137,7 @@ class CombinedTests(unittest.TestCase):
 
     def test_v2_diagnostics_count_generated_frames_and_encode(self):
         app=Starlette(routes=[WebSocketRoute('/vts/enhance_sequence',sequence.enhancement_socket)])
-        setup=dict(self.setup,frame_count=2,interpolation_multiplier=2)
+        setup=dict(self.setup,frame_count=2,interpolation_multiplier=2,frame_limit=0)
         payload=temporal.png((20,20,20,180))
         output_bytes=0
         wait_sites=[]
@@ -149,12 +149,16 @@ class CombinedTests(unittest.TestCase):
         with patch.object(sequence.app_log,'info') as log, \
              patch.object(sequence._SequenceTimings,'record',new=record):
             with TestClient(app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
-                socket.send_json(setup); self.assertEqual(socket.receive_json()['output_count'],3)
+                socket.send_json(setup); ready=socket.receive_json()
+                self.assertEqual((ready['output_count'], ready['frame_limit']),(3,0))
+                output_index=0
                 for index in range(2):
                     socket.send_json(dict(type='frame',index=index,bytes=len(payload)))
                     socket.send_bytes(payload)
                     for _ in range(1 if index==0 else 2):
                         header=socket.receive_json()
+                        self.assertEqual(header['index'],output_index)
+                        output_index+=1
                         data=bytearray()
                         while len(data)<header['bytes']: data.extend(socket.receive_bytes())
                         output_bytes+=len(data)
@@ -306,7 +310,7 @@ class CombinedTests(unittest.TestCase):
              patch.object(sequence,'encode_frame',side_effect=encode), patch.object(sequence.app_log,'info') as log:
             try:
                 with TestClient(app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
-                    socket.send_json(dict(self.setup,frame_count=2,interpolation_multiplier=8)); socket.receive_json()
+                    socket.send_json(dict(self.setup,frame_count=2,interpolation_multiplier=8,frame_limit=2)); socket.receive_json()
                     data=temporal.png((20,20,20,180))
                     socket.send_json(dict(type='frame',index=0,bytes=len(data))); socket.send_bytes(data)
                     self.assertTrue(entered.wait(2))
@@ -331,7 +335,7 @@ class CombinedTests(unittest.TestCase):
         self.assertRegex(encoded,r'peak_logical_bytes=[1-9][0-9]*')
         self.assertIn('put_wait_s=',encoded); self.assertIn('get_wait_s=',encoded)
         reservation=next(line for line in lines if 'receive_peak ' in line)
-        self.assertIn('frames=2/2',reservation); self.assertIn('remaining=0',reservation)
+        self.assertIn('frames=2 frame_limit=2',reservation); self.assertIn('remaining=0',reservation)
         self.assertTrue(all(len(line)<300 for line in lines))
 
     def test_combined_rgb_output_has_no_added_alpha_channel(self):

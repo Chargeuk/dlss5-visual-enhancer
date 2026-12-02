@@ -128,7 +128,7 @@ class _FrameBudget:
     scratch and driver allocations are separate and still need device-specific
     capacity validation; history is reserved until the native sessions close.
     """
-    FRAME_LIMIT = 2
+    DEFAULT_FRAME_LIMIT = 10
 
     def __init__(self, setup, multiplier):
         input_pixels = setup["width"] * setup["height"]
@@ -144,13 +144,17 @@ class _FrameBudget:
         # Persistent source/guide state and each interpolation stage's history
         # remain charged independently of a particular input's lifetime.
         self.history_bytes = 32 * input_pixels + (81 + 64 * levels) * output_pixels
-        self.limit_bytes = self.history_bytes + self.FRAME_LIMIT * self.per_frame_bytes
+        self.frame_limit = setup.get("frame_limit", self.DEFAULT_FRAME_LIMIT)
+        self.limit_bytes = (self.history_bytes + self.frame_limit * self.per_frame_bytes
+                            if self.frame_limit else None)
         self.frames = self.peak_frames = 0
         self.peak_bytes = self.history_bytes
-        self._credits = asyncio.BoundedSemaphore(self.FRAME_LIMIT)
+        # Zero removes only the global origin ceiling; stage queues still bound handoffs.
+        self._credits = asyncio.BoundedSemaphore(self.frame_limit) if self.frame_limit else None
 
     async def acquire(self):
-        await self._credits.acquire()
+        if self._credits is not None:
+            await self._credits.acquire()
         self.frames += 1
         self.peak_frames = max(self.peak_frames, self.frames)
         self.peak_bytes = max(self.peak_bytes, self.history_bytes + self.frames * self.per_frame_bytes)
@@ -159,7 +163,8 @@ class _FrameBudget:
         if self.frames <= 0:
             raise RuntimeError("Frame reservation released twice.")
         self.frames -= 1
-        self._credits.release()
+        if self._credits is not None:
+            self._credits.release()
 
 
 
@@ -252,13 +257,16 @@ def validate_setup(value):
         raise ValueError("VTS temporal enhancement protocol version 1, 2 or 3 is required.")
     allowed = {"version", "width", "height", "target_width", "target_height", "frame_count",
                "channels", "enable_neural_rendering", "vsr_quality", "parameters", "timeout_seconds", "queue_status",
-               "enable_frame_interpolation", "interpolation_multiplier", "gpu_stabilization"}
+               "enable_frame_interpolation", "interpolation_multiplier", "gpu_stabilization", "frame_limit"}
     if value["version"] == 3:
         allowed.add("direct_output")
         if "direct_output" not in value:
             raise ValueError("Protocol version 3 requires direct output settings.")
     if value.keys() - allowed:
         raise ValueError("Unknown sequence settings.")
+    frame_limit = value.get("frame_limit", _FrameBudget.DEFAULT_FRAME_LIMIT)
+    if isinstance(frame_limit, bool) or not isinstance(frame_limit, int) or frame_limit < 0:
+        raise ValueError("frame_limit must be a nonnegative integer.")
     if not isinstance(value.get("gpu_stabilization", False), bool):
         raise ValueError("gpu_stabilization must be a boolean.")
     enabled = value.get("enable_frame_interpolation", False)
@@ -702,8 +710,8 @@ async def enhancement_socket(websocket: WebSocket):
         opened = asyncio.Event()
         max_png_bytes = setup["width"] * setup["height"] * 8 + 1024 * 1024
         budget = _FrameBudget(setup, multiplier)
-        timing.log(f"receive_budget slots={budget.FRAME_LIMIT} per_frame_bytes={budget.per_frame_bytes} "
-                   f"history_bytes={budget.history_bytes} limit_bytes={budget.limit_bytes} native_scratch=excluded")
+        timing.log(f"receive_budget frame_limit={budget.frame_limit} per_frame_bytes={budget.per_frame_bytes} "
+                   f"history_bytes={budget.history_bytes} estimated_limit_bytes={budget.limit_bytes if budget.limit_bytes is not None else 'natural_no_global_ceiling'} native_scratch=excluded")
 
         async def receive_frames():
             try:
@@ -974,6 +982,8 @@ async def enhancement_socket(websocket: WebSocket):
                 ready = dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
                     output_count=output_count, width=setup["target_width"], height=setup["target_height"],
                     channels=setup["channels"])
+                if "frame_limit" in setup:
+                    ready["frame_limit"] = setup["frame_limit"]
                 ready.update(wire_stabilization())
                 if direct is not None:
                     ready["direct_output"] = True
@@ -1056,8 +1066,8 @@ async def enhancement_socket(websocket: WebSocket):
             elapsed = time.perf_counter() - timing.queue_started
             timing.stages["queue"] = (1, elapsed, elapsed)
         if budget is not None:
-            timing.log(f"receive_peak frames={budget.peak_frames}/{budget.FRAME_LIMIT} "
-                       f"bytes={budget.peak_bytes}/{budget.limit_bytes} remaining={budget.frames}")
+            timing.log(f"receive_peak frames={budget.peak_frames} frame_limit={budget.frame_limit} "
+                       f"estimated_bytes={budget.peak_bytes} remaining={budget.frames}")
         if queues:
             timing.log(f"queue_peak items={queue_totals.peak_items} logical_bytes={queue_totals.peak_bytes} "
                        f"remaining_items={queue_totals.items} remaining_bytes={queue_totals.bytes}")

@@ -2,6 +2,7 @@ import asyncio
 import io
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -176,6 +177,18 @@ class ProcessingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "gpu_stabilization"):
             module.validate_setup(dict(self.setup, gpu_stabilization=1))
 
+    def test_frame_limit_validation_for_all_protocols(self):
+        for version in (1, 2, 3):
+            base = dict(self.setup, version=version)
+            if version == 3:
+                base['direct_output'] = {}
+            self.assertNotIn('frame_limit', module.validate_setup(base))
+            for limit in (0, 2, 10, 10**100):
+                self.assertEqual(module.validate_setup(dict(base, frame_limit=limit))['frame_limit'], limit)
+            for limit in (True, False, -1, 1.0, None, '10'):
+                with self.subTest(version=version, limit=limit), self.assertRaisesRegex(ValueError, 'frame_limit'):
+                    module.validate_setup(dict(base, frame_limit=limit))
+
     def test_rejects_hdr_outer_iterations_bad_dimensions_and_wrong_png(self):
         for override in [dict(parameters={'iterations':2}),dict(parameters={'nr_passes':5}),
                          dict(channels=2),dict(target_width=32),dict(width=True)]:
@@ -229,7 +242,7 @@ class FakeSequence:
 class BudgetTests(unittest.IsolatedAsyncioTestCase):
     async def test_frame_and_byte_reservations_bound_admission_and_cancel_cleanly(self):
         setup=dict(width=128,height=96,target_width=192,target_height=144)
-        budget=module._FrameBudget(setup, 4)
+        budget=module._FrameBudget(dict(setup,frame_limit=2), 4)
         self.assertGreater(budget.history_bytes,0)
         self.assertEqual(budget.limit_bytes,budget.history_bytes+2*budget.per_frame_bytes)
         await budget.acquire(); await budget.acquire()
@@ -247,7 +260,7 @@ class BudgetTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError): await blocked
         budget.release(); budget.release()
         self.assertEqual(budget.frames,0)
-        larger=module._FrameBudget(dict(setup,target_width=384,target_height=288),8)
+        larger=module._FrameBudget(dict(setup,target_width=384,target_height=288,frame_limit=2),8)
         self.assertGreater(larger.limit_bytes,budget.limit_bytes)
         # Length is irrelevant to both per-frame and persistent-history budgets.
         self.assertEqual(module._FrameBudget(dict(setup,frame_count=1),4).limit_bytes,
@@ -297,6 +310,91 @@ class SocketTests(unittest.TestCase):
         self.assertIn('first_output_s=none',end)
         self.assertTrue(FakeSequence.instances[-1].closed.is_set())
 
+    def test_limits_and_natural_pipeline_saturation_and_cleanup(self):
+        class ObservedBudget(module._FrameBudget):
+            instances = []
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.instances.append(self)
+        original_send = module.WebSocket.send_json
+        results = {}
+        # Block the production output sender while enough frames are offered to fill
+        # every handoff. Compare two clip lengths to detect clip-sized accumulation.
+        for limit, count, disconnect in ((2, 30, False), (10, 30, False),
+                                         (0, 30, False), (0, 60, False),
+                                         (100, 60, False), (2, 30, True), (0, 30, True)):
+            with self.subTest(limit=limit, count=count, disconnect=disconnect):
+                gate = threading.Event()
+                output_blocked = threading.Event()
+                logged_peak = threading.Event()
+                def observe_log(tag, message):
+                    if 'receive_peak ' in message: logged_peak.set()
+                async def delayed_send(socket, message):
+                    if message.get('type') == 'enhanced':
+                        output_blocked.set()
+                        await asyncio.to_thread(gate.wait, 10)
+                    return await original_send(socket, message)
+                ObservedBudget.instances = []
+                with patch.object(module, '_FrameBudget', ObservedBudget), \
+                     patch.object(module.WebSocket, 'send_json', new=delayed_send), \
+                     patch.object(module.app_log, 'info', side_effect=observe_log) as log:
+                    try:
+                        with self.connect() as socket:
+                            socket.send_json(dict(self.setup, frame_count=count, frame_limit=limit))
+                            self.assertEqual(socket.receive_json()['frame_limit'], limit)
+                            for index in range(count): self.send_frame(socket, index)
+                            self.assertTrue(output_blocked.wait(5))
+                            budget = ObservedBudget.instances[-1]
+                            deadline = time.monotonic() + 5
+                            last = -1
+                            stable_since = time.monotonic()
+                            while time.monotonic() < deadline:
+                                current = budget.frames
+                                if current != last:
+                                    last, stable_since = current, time.monotonic()
+                                if time.monotonic() - stable_since > .3:
+                                    break
+                                time.sleep(.01)
+                            else: self.fail('pipeline did not saturate')
+                            if limit in (2, 10): self.assertEqual(budget.frames, limit)
+                            else: self.assertGreater(budget.frames, 10)
+                            results[(limit, count, disconnect)] = budget.frames
+                            gate.set()
+                            if not disconnect:
+                                for index in range(count):
+                                    self.assertEqual(socket.receive_json()['index'], index)
+                                    self.assertEqual(socket.receive_bytes(), self.png)
+                                socket.send_json(dict(type='end'))
+                                self.assertEqual(socket.receive_json()['type'], 'done')
+                    finally:
+                        gate.set()
+                    self.assertTrue(FakeSequence.instances[-1].closed.wait(5))
+                    if not disconnect: self.assertTrue(logged_peak.wait(5))
+                    deadline = time.monotonic() + 5
+                    while budget.frames and time.monotonic() < deadline: time.sleep(.01)
+                    self.assertEqual(budget.frames, 0)
+                    lines = [call.args[1] for call in log.call_args_list]
+                    if not disconnect:
+                        self.assertTrue(any('receive_peak ' in line and 'remaining=0' in line for line in lines))
+                        self.assertTrue(any('remaining_items=0 remaining_bytes=0' in line for line in lines))
+                    for line in lines:
+                        if 'queue=' in line and 'peak_items=' in line:
+                            self.assertLessEqual(int(line.split('peak_items=')[1].split()[0]), 1)
+        self.assertEqual(results[(0, 30, False)], results[(0, 60, False)])
+        self.assertEqual(results[(0, 60, False)], results[(100, 60, False)])
+
+    def test_default_ready_keeps_wire_shape_and_uses_ten(self):
+        class ObservedBudget(module._FrameBudget):
+            instances = []
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.instances.append(self)
+        with patch.object(module, '_FrameBudget', ObservedBudget):
+            with self.connect() as socket:
+                socket.send_json(self.setup)
+                self.assertNotIn('frame_limit', socket.receive_json())
+                self.assertEqual(ObservedBudget.instances[-1].frame_limit, 10)
+
     def test_slow_processing_bounds_admission_and_drains_after_disconnect(self):
         class BlockedSequence(FakeSequence):
             release=threading.Event()
@@ -321,7 +419,7 @@ class SocketTests(unittest.TestCase):
                      patch.object(module,'_FrameBudget',ObservedBudget):
                     try:
                         with self.connect() as socket:
-                            socket.send_json(dict(self.setup,frame_count=3)); socket.receive_json()
+                            socket.send_json(dict(self.setup,frame_count=3,frame_limit=2)); socket.receive_json()
                             for index in range(3): self.send_frame(socket,index)
                             self.assertTrue(BlockedSequence.instances[-1].entered.wait(2))
                             self.assertTrue(ObservedBudget.blocked.wait(2))
