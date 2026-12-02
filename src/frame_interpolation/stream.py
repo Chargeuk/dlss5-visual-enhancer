@@ -76,9 +76,11 @@ class InterpolationStream:
             raise
 
     def motion_info(self):
+        backends = {stage.guides.motion_backend for stage in self.stages}
         reasons = [stage.guides.motion_fallback_reason for stage in self.stages
                    if stage.guides.motion_fallback_reason]
-        info = {"interpolation_motion_backend": "opencv_cpu" if reasons else "opencv_opencl"}
+        backend = next(iter(backends)) if len(backends) == 1 else "opencv_mixed"
+        info = {"interpolation_motion_backend": backend}
         if reasons:
             info["interpolation_motion_fallback_reason"] = reasons[0]
         return info

@@ -92,7 +92,7 @@ class DLSSGGuideGenerator:
                 calculated = self._calculate(current)
                 calculated[..., 0] *= self.width / self.flow_width
                 calculated[..., 1] *= self.height / self.flow_height
-                # Reducing an HÃ—WÃ—2 boolean array along its tiny last axis is
+                # Reducing an H×W×2 boolean array along its tiny last axis is
                 # expensive. These two channel checks produce the same mask.
                 finite = np.isfinite(calculated[..., 0])
                 np.logical_and(finite, np.isfinite(calculated[..., 1]), out=finite)

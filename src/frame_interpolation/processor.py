@@ -309,7 +309,7 @@ def interpolate_video(
             )
             output_count = output_frame_count(duration, options.target_rate)
             timings["probe_seconds"] = time.perf_counter() - probe_started
-            _report_progress(0.01, f"{plan.path}: {source_rate} â†’ {options.target_rate} FPS")
+            _report_progress(0.01, f"{plan.path}: {source_rate} → {options.target_rate} FPS")
 
             destination = prepare_output_dir(output_dir, default=OUTPUTS)
             JOBS.mkdir(exist_ok=True)

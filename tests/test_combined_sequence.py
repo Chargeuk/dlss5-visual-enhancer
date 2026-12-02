@@ -146,6 +146,23 @@ class CombinedTests(unittest.TestCase):
                 subject.close()
             self.assertEqual(subject.interpolation_motion_info(), info)
 
+    def test_motion_info_reports_each_cascade_backend_combination(self):
+        subject = interpolation.InterpolationStream(dict(width=64, height=64, frame_count=2, multiplier=4), JobController())
+        def stage(backend, reason=None):
+            return SimpleNamespace(guides=SimpleNamespace(motion_backend=backend, motion_fallback_reason=reason))
+        for stages, expected in (
+            ([stage('opencv_cpu', 'unavailable'), stage('opencv_cpu', 'unavailable')], 'opencv_cpu'),
+            ([stage('opencv_opencl'), stage('opencv_opencl')], 'opencv_opencl'),
+            ([stage('opencv_opencl'), stage('opencv_cpu', 'OpenCL failed')], 'opencv_mixed'),
+        ):
+            subject.stages = stages
+            info = subject.motion_info()
+            self.assertEqual(info['interpolation_motion_backend'], expected)
+            if expected == 'opencv_mixed':
+                self.assertEqual(info['interpolation_motion_fallback_reason'], 'OpenCL failed')
+            if expected == 'opencv_opencl':
+                self.assertNotIn('interpolation_motion_fallback_reason', info)
+
     def test_opencl_motion_uses_empty_output_and_falls_back_on_error(self):
         from src.frame_interpolation import guides
         empty = object()
