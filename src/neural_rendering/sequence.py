@@ -35,6 +35,8 @@ from ..frame_interpolation.guides import Guide
 
 CHUNK_BYTES = 256 * 1024
 IDLE_TIMEOUT = 120
+_DIRECT_JPEG_WORKERS = 2
+_DIRECT_JPEG_WINDOW = 4
 NEURAL_PARAMETERS = {
     "nr_passes", "nr_style", "nr_intensity", "local_tone_strength",
     "local_structure_strength", "skin_structure_strength", "automatic_mask",
@@ -104,7 +106,7 @@ class _SequenceTimings:
                   ("interpolation", "interpolation_guide_prepare", "interpolation_native_round_trip",
                    "interpolation_output_assembly", "png_encode", "output_send"))
         if 'direct_encode' in self.stages or 'direct_write' in self.stages:
-            groups += (("direct_encode", "direct_write"),)
+            groups += (("direct_prepare", "direct_encode", "direct_write", "direct_job_dispatch_to_write"),)
         for names in groups:
             fields = []
             for name in names:
@@ -716,7 +718,7 @@ class CombinedEnhancementSequence(EnhancementSequence):
 async def enhancement_socket(websocket: WebSocket):
     await websocket.accept()
     controller = JobController()
-    receiver = decoder = packer = vsr_worker = unpacker = neural_worker = flow_worker = interpolation_preparer = interpolator = encoder = sender = processing = stream = executor = cpu_executor = pack_executor = vsr_executor = unpack_executor = flow_executor = neural_executor = interpolation_prepare_executor = interpolation_executor = encode_executor = None
+    receiver = decoder = packer = vsr_worker = unpacker = neural_worker = flow_worker = interpolation_preparer = interpolator = encoder = sender = processing = stream = executor = cpu_executor = pack_executor = vsr_executor = unpack_executor = flow_executor = neural_executor = interpolation_prepare_executor = interpolation_executor = encode_executor = jpeg_executor = None
     budget = incoming = prepared = packed_queue = vsr_queue = unpacked_queue = flow_queue = neural_queue = interpolation_prepared_queue = interpolation_queue = encoded_queue = None
     queues = []
     queue_totals = _QueueTotals()
@@ -928,6 +930,101 @@ async def enhancement_socket(websocket: WebSocket):
                 if lease is not None and not transferred:
                     lease.release()
 
+        async def encode_jpeg_frames():
+            """Prepare concurrently, write as ready, and publish in index order.
+
+            The window includes written-but-not-published metadata so a stalled
+            early frame cannot cause an unbounded reorder buffer.
+            """
+            pending = {}
+            ready = {}
+            leases = set()
+            source = None
+            work = None
+            frames = deque()
+            next_output = next_publish = 0
+            ended = False
+            peak = 0
+            pool_started = time.perf_counter()
+            try:
+                while True:
+                    while frames and len(pending) + len(ready) < _DIRECT_JPEG_WINDOW:
+                        index, frame, cut, first, last, lease = frames.popleft()
+                        started = time.perf_counter()
+                        future = asyncio.ensure_future(asyncio.get_running_loop().run_in_executor(
+                            jpeg_executor, direct.prepare_jpeg, next_output, frame))
+                        pending[future] = (next_output, index, cut, first, last, lease, started)
+                        next_output += 1
+                        peak = max(peak, len(pending) + len(ready))
+                        del frame
+                    while next_publish in ready:
+                        index, cut, first, last, lease = ready.pop(next_publish)
+                        await encoded_queue.put((index, None, cut, first, last, lease))
+                        if last:
+                            leases.discard(lease)
+                        next_publish += 1
+                    if frames and len(pending) + len(ready) < _DIRECT_JPEG_WINDOW:
+                        continue
+                    if ended and not frames and not pending and not ready:
+                        await encoded_queue.put(None)
+                        return
+                    if not ended and not frames and source is None and len(pending) + len(ready) < _DIRECT_JPEG_WINDOW:
+                        source = asyncio.create_task(next_item(interpolation_queue, interpolator, drain_ready=True))
+                    waiting = set(pending)
+                    if source is not None:
+                        waiting.add(source)
+                    done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                    # One disk owner commits whichever prepared frame finishes first.
+                    for future in done & pending.keys():
+                        output_index, index, cut, first, last, lease, started = pending.pop(future)
+                        files = future.result()
+                        work = asyncio.ensure_future(asyncio.get_running_loop().run_in_executor(
+                            encode_executor, direct.write_prepared, files))
+                        await asyncio.shield(work)
+                        work = None
+                        timing.record("direct_job_dispatch_to_write", time.perf_counter() - started)
+                        ready[output_index] = (index, cut, first, last, lease)
+                        del files
+                    if source is not None and source in done:
+                        item = source.result()
+                        source = None
+                        if item is None:
+                            ended = True
+                        else:
+                            index, value = item
+                            output_frames, cut = value
+                            lease = _OriginCredit(budget)
+                            leases.add(lease)
+                            count = len(output_frames)
+                            frames.extend((index, frame, cut, i == 0, i == count - 1, lease)
+                                          for i, frame in enumerate(output_frames))
+                            del item, value, output_frames
+            except BaseException as exc:
+                if not isinstance(exc, asyncio.CancelledError) and not any(exc is prior for prior in failures):
+                    failures.append(exc)
+                controller.stop()
+                raise
+            finally:
+                # Executor cancellation cannot stop active I/O or compression.
+                with anyio.CancelScope(shield=True):
+                    if source is not None:
+                        if not source.done():
+                            source.cancel()
+                        with suppress(BaseException):
+                            item = await source
+                            if item is not None:
+                                budget.release()
+                    if work is not None:
+                        with suppress(BaseException):
+                            await asyncio.shield(work)
+                    for future in pending:
+                        with suppress(BaseException):
+                            await asyncio.shield(future)
+                    for lease in leases:
+                        lease.release()
+                timing.log(f"direct_jpeg_pool workers={_DIRECT_JPEG_WORKERS} window={_DIRECT_JPEG_WINDOW} "
+                           f"peak_jobs={peak} wall_s={time.perf_counter()-pool_started:.3f}")
+
         def wire_stabilization(first=True):
             info = {}
             if first and setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info"):
@@ -993,6 +1090,8 @@ async def enhancement_socket(websocket: WebSocket):
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal")
             cpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-decode")
             encode_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-encode")
+            if direct is not None and direct.format == "jpg":
+                jpeg_executor = ThreadPoolExecutor(max_workers=_DIRECT_JPEG_WORKERS, thread_name_prefix="vts-jpeg-prepare")
             use_vsr = reduced != (setup["target_width"], setup["target_height"])
             if use_vsr or setup.get("enable_neural_rendering", True):
                 pack_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-pack")
@@ -1030,7 +1129,7 @@ async def enhancement_socket(websocket: WebSocket):
                 interpolation_function = stream.run_interpolation
             interpolator = asyncio.create_task(stage_frames(interpolation_source, interpolation_producer, interpolation_queue,
                 interpolation_function, interpolation_executor))
-            encoder = asyncio.create_task(encode_frames())
+            encoder = asyncio.create_task(encode_jpeg_frames() if jpeg_executor is not None else encode_frames())
             try:
                 with timing.measure("open"):
                     processing = asyncio.create_task(run(stream.open_vsr, owner=vsr_executor))
@@ -1114,7 +1213,7 @@ async def enhancement_socket(websocket: WebSocket):
             receiver.cancel()
             with suppress(BaseException):
                 await receiver
-        for owner in (encode_executor, interpolation_executor, interpolation_prepare_executor, neural_executor, flow_executor, unpack_executor,
+        for owner in (jpeg_executor, encode_executor, interpolation_executor, interpolation_prepare_executor, neural_executor, flow_executor, unpack_executor,
                       vsr_executor, pack_executor, cpu_executor, executor):
             if owner is not None:
                 owner.shutdown(wait=True, cancel_futures=True)

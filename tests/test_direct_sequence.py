@@ -2,6 +2,8 @@ import asyncio
 import io
 import os
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -285,6 +287,104 @@ class DirectSequenceTests(unittest.TestCase):
         self.assertEqual(target.read_text(),token)
         self.assertFalse((stage/'.vts-reply').exists())
 
+
+    def test_jpeg_pool_writes_out_of_order_but_acknowledges_in_order(self):
+        for multiplier in (1, 2):
+            with self.subTest(multiplier=multiplier):
+                stage, token = self.stage()
+                setup = self.setup_direct(stage, token, format='jpg', tail_indices=[])
+                setup.update(frame_count=8, frame_limit=0,
+                             enable_frame_interpolation=multiplier == 2)
+                gate, later_written = threading.Event(), threading.Event()
+                prepared, written = [], []
+                original_prepare = direct_output.DirectOutput.prepare_jpeg
+                original_write = direct_output.DirectOutput.write_prepared
+                def prepare(writer, index, rgba):
+                    prepared.append(index)
+                    if index == 0 and not gate.wait(10):
+                        raise RuntimeError('timed out waiting for test gate')
+                    return original_prepare(writer, index, rgba)
+                def write(writer, files):
+                    result = original_write(writer, files)
+                    written.append(files[0][0])
+                    if files[0][0].endswith('_000008.jpg'):
+                        later_written.set()
+                    return result
+                try:
+                    with patch.object(direct_output.DirectOutput, 'prepare_jpeg', new=prepare), \
+                         patch.object(direct_output.DirectOutput, 'write_prepared', new=write), \
+                         TestClient(self.app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+                        socket.send_json(setup); socket.receive_json()
+                        socket.send_json(dict(type='direct_confirm')); socket.receive_json()
+                        for i in range(8):
+                            self.frame(socket, i, 20 + i * 10)
+                        socket.send_json(dict(type='end'))
+                        self.assertTrue(later_written.wait(5))
+                        # Even with unlimited source credits, the stalled first job
+                        # holds the whole fixed output window, including ready results.
+                        time.sleep(.2)
+                        self.assertLessEqual(len(prepared), sequence._DIRECT_JPEG_WINDOW)
+                        self.assertNotIn('mapped_list_000001_000007.jpg', written)
+                        gate.set()
+                        acknowledgements = [socket.receive_json() for _ in range(8)]
+                        self.assertEqual(acknowledgements, [dict(type='frame_done', index=i,
+                            written=1 if i == 0 else i * multiplier + 1) for i in range(8)])
+                        self.assertEqual(socket.receive_json()['type'], 'done')
+                finally:
+                    gate.set()
+                self.assertEqual(len(written), 7 * multiplier + 1)
+                for i in range(8):
+                    with Image.open(stage / f'mapped_list_000001_{7 + i * multiplier:06d}.jpg') as image:
+                        self.assertAlmostEqual(image.getpixel((0, 0))[0], ((20 + i * 10) * 180 + 255 * 75) / 255, delta=2)
+
+    def test_jpeg_pool_failure_cleans_created_files(self):
+        stage, token = self.stage()
+        setup = self.setup_direct(stage, token, format='jpg', tail_indices=[])
+        setup.update(frame_count=2, enable_frame_interpolation=False)
+        original = direct_output.DirectOutput.write_prepared
+        def fail(writer, files):
+            if files[0][0].endswith('_000008.jpg'):
+                raise OSError('synthetic JPEG write failure')
+            return original(writer, files)
+        with patch.object(direct_output.DirectOutput, 'write_prepared', new=fail), \
+             TestClient(self.app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+            socket.send_json(setup); socket.receive_json()
+            socket.send_json(dict(type='direct_confirm')); socket.receive_json()
+            self.frame(socket, 0, 20)
+            self.assertEqual(socket.receive_json()['type'], 'frame_done')
+            self.frame(socket, 1, 30)
+            self.assertEqual(socket.receive_json()['type'], 'error')
+        self.assertEqual({p.name for p in stage.iterdir()}, {'.vts-probe'})
+
+    def test_jpeg_pool_disconnect_waits_for_active_preparation_and_cleans_up(self):
+        stage, token = self.stage()
+        setup = self.setup_direct(stage, token, format='jpg', tail_indices=[])
+        setup.update(frame_count=2, enable_frame_interpolation=False)
+        entered, gate, finished = threading.Event(), threading.Event(), threading.Event()
+        original = direct_output.DirectOutput.prepare_jpeg
+        def prepare(writer, index, rgba):
+            entered.set()
+            if not gate.wait(10):
+                raise RuntimeError('timed out waiting for test gate')
+            try:
+                return original(writer, index, rgba)
+            finally:
+                finished.set()
+        timer = threading.Timer(.3, gate.set)
+        try:
+            with patch.object(direct_output.DirectOutput, 'prepare_jpeg', new=prepare), \
+                 TestClient(self.app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+                socket.send_json(setup); socket.receive_json()
+                socket.send_json(dict(type='direct_confirm')); socket.receive_json()
+                self.frame(socket, 0, 20)
+                self.assertTrue(entered.wait(5))
+                timer.start()
+            self.assertTrue(finished.is_set())
+        finally:
+            gate.set()
+            if timer.is_alive():
+                timer.join()
+        self.assertEqual({p.name for p in stage.iterdir()}, {'.vts-probe'})
 
 if __name__ == '__main__':
     unittest.main()
