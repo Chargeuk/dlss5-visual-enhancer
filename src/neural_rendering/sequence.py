@@ -110,6 +110,8 @@ class _SequenceTimings:
                   ("interpolation_motion_grayscale", "interpolation_motion_scene_check"),
                   ("interpolation_motion_estimate", "interpolation_motion_resize"),
                   ("interpolation_motion_download", "interpolation_motion_finish"),
+                  ("interpolation_motion_gpu_finish_kernel", "interpolation_motion_gpu_finish_download"),
+                  ("interpolation_motion_gpu_finish_success", "interpolation_motion_gpu_finish_fallback_download"),
                   ("interpolation_native_pipe_write", "interpolation_native_reply_wait"),
                   ("interpolation_native_result_read",),
                   ("interpolation_motion_prepare_worker", "interpolation_motion_estimate_worker"),

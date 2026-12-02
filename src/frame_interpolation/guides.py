@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+import threading
+from typing import NamedTuple
 
 import cv2
 import numpy as np
 
 from ..core import app_log
+from .opencl_motion import OpenCLMotionFinisher
 
 
 @dataclass(slots=True)
@@ -27,10 +30,15 @@ class PreparedGuide:
     duplicate: bool
 
 
+class FinalizedFlow(NamedTuple):
+    motion: np.ndarray
+    confidence: float
+
+
 @dataclass(frozen=True, slots=True)
 class EstimatedGuide:
     prepared: PreparedGuide
-    flow: np.ndarray | None
+    flow: np.ndarray | FinalizedFlow | None
 
 
 class DLSSGGuideGenerator:
@@ -49,6 +57,8 @@ class DLSSGGuideGenerator:
         self.flow.setFinestScale(1)
         self.motion_backend = "opencv_cpu"
         self.motion_fallback_reason = None
+        self._finisher_local = threading.local()
+        self._finisher_disabled = False
         if gpu_motion:
             try:
                 if not cv2.ocl.haveOpenCL():
@@ -90,8 +100,30 @@ class DLSSGGuideGenerator:
                     vectors = self.flow.calc(current, previous, cv2.UMat())
                 with self._measure("resize"):
                     vectors = cv2.resize(vectors, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
-                with self._measure("download"):
-                    return vectors.get()
+                if not self._finisher_disabled:
+                    try:
+                        finisher = getattr(self._finisher_local, "finisher", None)
+                        if finisher is None:
+                            finisher = OpenCLMotionFinisher()
+                            self._finisher_local.finisher = finisher
+                            app_log.info("frame-interp", "Motion finishing backend=opencv_opencl (estimate worker)")
+                        motion, confidence = finisher.finish(
+                            vectors, self.width, self.height,
+                            self.width / self.flow_width, self.height / self.flow_height, self._measure)
+                        # Count completed downloads, not just enqueues.
+                        with self._measure("gpu_finish_success"):
+                            pass
+                        return FinalizedFlow(motion, confidence)
+                    except Exception as exc:
+                        self._finisher_disabled = True
+                        finisher = getattr(self._finisher_local, "finisher", None)
+                        if finisher is not None:
+                            finisher.close()
+                            self._finisher_local.finisher = None
+                        app_log.info("frame-interp", f"Motion finishing backend=cpu fallback: {exc}")
+                with self._measure("gpu_finish_fallback_download"):
+                    with self._measure("download"):
+                        return vectors.get()
             except Exception as exc:
                 self._fallback(exc)
         with self._measure("estimate"):
@@ -125,7 +157,7 @@ class DLSSGGuideGenerator:
         if prepared.previous is None or prepared.reset or prepared.duplicate:
             return EstimatedGuide(prepared, None)
         flow = self._calculate(prepared.current, prepared.previous)
-        return EstimatedGuide(prepared, np.array(flow, copy=True, order="C"))
+        return EstimatedGuide(prepared, flow if isinstance(flow, FinalizedFlow) else np.array(flow, copy=True, order="C"))
 
     def finish(self, estimated: EstimatedGuide) -> Guide:
         with self._measure("finish"):
@@ -134,6 +166,11 @@ class DLSSGGuideGenerator:
             if estimated.flow is None:
                 vectors = np.zeros((self.height, self.width, 2), dtype=np.float16)
                 confidence = 1.0 if prepared.duplicate else 0.0
+            elif isinstance(estimated.flow, FinalizedFlow):
+                confidence = estimated.flow.confidence
+                reset = confidence < 0.98
+                vectors = (np.zeros((self.height, self.width, 2), dtype=np.float16) if reset
+                           else estimated.flow.motion)
             else:
                 # Keep the estimated flow owned by its carrier; finishing can run
                 # independently without mutating shared or reusable storage.
