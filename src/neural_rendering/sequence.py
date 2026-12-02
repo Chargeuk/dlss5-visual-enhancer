@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import io
 import math
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -44,6 +45,7 @@ class _SequenceTimings:
         self.started = time.perf_counter()
         self.job = uuid.uuid4().hex[:10]
         self.stages = {}
+        self._stages_lock = threading.Lock()
         self.worker_timings = {}
         self.received = self.processed = self.sent = 0
         self.input_bytes = self.output_bytes = 0
@@ -60,8 +62,9 @@ class _SequenceTimings:
             yield
         finally:
             duration = time.perf_counter() - started
-            count, total, maximum = self.stages.get(name, (0, 0.0, 0.0))
-            self.stages[name] = (count + 1, total + duration, max(maximum, duration))
+            with self._stages_lock:
+                count, total, maximum = self.stages.get(name, (0, 0.0, 0.0))
+                self.stages[name] = (count + 1, total + duration, max(maximum, duration))
 
     def log(self, text):
         # Logging must never interfere with job processing or resource release.
@@ -210,6 +213,7 @@ class EnhancementSequence:
         self.reduced = tuple(min(a, b) for a, b in zip(self.size, self.target))
         self.neural = self.vsr = self.guides = None
         self.next_index = 0
+        self.pack_index = 0
         self.scene_cuts = 0
         self.stats = {}
         self.timings = _SequenceTimings()
@@ -274,19 +278,38 @@ class EnhancementSequence:
         rgba, cut = self.push_pixels_prepared(rgba, index)
         return self.encode(rgba), cut
 
-    def push_pixels_prepared(self, rgba, index):
+    def pack_prepared(self, rgba, index):
+        """Advance ordered source guides and prepare VSR input on the CPU."""
         if self.controller.cancel.is_set():
             raise Cancelled("Sequence stopped.")
-        if index != self.next_index:
+        if index != self.pack_index:
             raise ValueError("Input frames must arrive once, in sequence.")
         guide = None
         if self.guides is not None:
             with self.timings.measure("guides"):
                 guide = self.guides.process(rgba)
+        alpha = worker_input = None
         if self.vsr is not None:
             with self.timings.measure("vsr_convert"):
                 alpha = rgba[..., 3].copy() if self.setup["channels"] == 4 else None
                 worker_input = srgb_to_worker(rgba)
+        self.pack_index += 1
+        return rgba, guide, alpha, worker_input
+
+    def push_pixels_prepared(self, rgba, index):
+        return self.push_pixels_packed(self.pack_prepared(rgba, index), index)
+
+    def push_packed(self, packed, index):
+        rgba, cut = self.push_pixels_packed(packed, index)
+        return self.encode(rgba), cut
+
+    def push_pixels_packed(self, packed, index):
+        if self.controller.cancel.is_set():
+            raise Cancelled("Sequence stopped.")
+        if index != self.next_index:
+            raise ValueError("Input frames must arrive once, in sequence.")
+        rgba, guide, alpha, worker_input = packed
+        if self.vsr is not None:
             with self.timings.measure("vsr_native"):
                 worker_output = self.vsr.process_frame(worker_input)
             del worker_input
@@ -359,6 +382,10 @@ class CombinedEnhancementSequence(EnhancementSequence):
         rgba, cut = self.push_pixels_prepared(rgba, index)
         return self._interpolate_frames(rgba, index, cut)
 
+    def push_frames_packed(self, packed, index):
+        rgba, cut = self.push_pixels_packed(packed, index)
+        return self._interpolate_frames(rgba, index, cut)
+
     def _interpolate_frames(self, rgba, index, cut):
         frames = []
         if self.interpolation is not None:
@@ -389,8 +416,9 @@ class CombinedEnhancementSequence(EnhancementSequence):
 async def enhancement_socket(websocket: WebSocket):
     await websocket.accept()
     controller = JobController()
-    receiver = decoder = processing = stream = executor = cpu_executor = None
-    budget = incoming = prepared = None
+    receiver = decoder = packer = processing = stream = executor = cpu_executor = pack_executor = None
+    budget = incoming = prepared = packed_queue = None
+    failures = []
     active_credit = False
     complete = False
     timing = _SequenceTimings()
@@ -410,6 +438,8 @@ async def enhancement_socket(websocket: WebSocket):
                    f"nr_passes={setup.get('parameters', {}).get('nr_passes', 1)} interp={multiplier}")
         incoming = asyncio.Queue(maxsize=1)
         prepared = asyncio.Queue(maxsize=1)
+        packed_queue = asyncio.Queue(maxsize=1)
+        opened = asyncio.Event()
         max_png_bytes = setup["width"] * setup["height"] * 8 + 1024 * 1024
         budget = _FrameBudget(setup, multiplier)
         timing.log(f"receive_budget slots={budget.FRAME_LIMIT} per_frame_bytes={budget.per_frame_bytes} "
@@ -446,7 +476,9 @@ async def enhancement_socket(websocket: WebSocket):
                 if await asyncio.wait_for(websocket.receive_json(), timeout) != {"type": "end"}:
                     raise ValueError("Expected the end of the frame sequence.")
                 await incoming.put(None)
-            except BaseException:
+            except BaseException as exc:
+                if not isinstance(exc, asyncio.CancelledError):
+                    failures.append(exc)
                 controller.stop()
                 raise
 
@@ -470,36 +502,37 @@ async def enhancement_socket(websocket: WebSocket):
         async def run(function, *args):
             return await asyncio.get_running_loop().run_in_executor(executor, function, *args)
 
-        async def prepare_frames():
+        async def stage_frames(source, producer, destination, function, owner, *, wait_open=False):
+            """One ordered worker and one whole-origin credit per queue item."""
             owned = False
             work = None
             try:
+                if wait_open:
+                    await opened.wait()
                 while True:
-                    item = await next_item(incoming, receiver)
+                    item = await next_item(source, producer)
                     if item is None:
-                        await prepared.put(None)
+                        await destination.put(None)
                         return
-                    index, png = item
+                    index, value = item
                     del item
                     owned = True
-                    # Lightweight fakes retain the original push contract; real
-                    # sequences decode on the dedicated ordered CPU owner.
-                    decode = getattr(stream, "decode_prepare", None)
-                    if decode is None:
-                        pixels = png
+                    if owner is None:
+                        result = function(value, index)
                     else:
-                        work = asyncio.ensure_future(asyncio.get_running_loop().run_in_executor(cpu_executor, decode, png))
-                        pixels = await asyncio.shield(work)
+                        work = asyncio.ensure_future(asyncio.get_running_loop().run_in_executor(owner, function, value, index))
+                        result = await asyncio.shield(work)
                         del work
                         work = None
-                    del png
-                    await prepared.put((index, pixels))
+                    del value
+                    await destination.put((index, result))
                     owned = False
-                    del pixels
-            except BaseException:
+                    del result
+            except BaseException as exc:
+                if not isinstance(exc, asyncio.CancelledError) and not any(exc is prior for prior in failures):
+                    failures.append(exc)
                 controller.stop()
-                # A cancelled asyncio future cannot stop a running decoder.
-                # Retain its origin credit until the worker has actually settled.
+                # A cancelled future cannot stop the underlying worker.
                 if work is not None and not work.done():
                     with anyio.CancelScope(shield=True):
                         with suppress(BaseException):
@@ -516,30 +549,33 @@ async def enhancement_socket(websocket: WebSocket):
             timing.queue_finished = True
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal")
             cpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-decode")
+            if reduced != (setup["target_width"], setup["target_height"]) or setup.get("enable_neural_rendering", True):
+                pack_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-pack")
             stream = CombinedEnhancementSequence(setup, controller) if combined else EnhancementSequence(setup, controller)
             stream.timings = timing
             receiver = asyncio.create_task(receive_frames())
-            decoder = asyncio.create_task(prepare_frames())
+            decoder = asyncio.create_task(stage_frames(incoming, receiver, prepared,
+                lambda png, index: stream.decode_prepare(png), cpu_executor))
+            packer = asyncio.create_task(stage_frames(prepared, decoder, packed_queue,
+                stream.pack_prepared, pack_executor, wait_open=True))
             try:
                 with timing.measure("open"):
                     processing = asyncio.create_task(run(stream.open))
                     await asyncio.shield(processing)
+                opened.set()
                 await websocket.send_json(dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
                     output_count=output_count, width=setup["target_width"], height=setup["target_height"],
                     channels=setup["channels"]))
                 output_index = 0
                 for index in range(setup["frame_count"]):
                     with timing.measure("input_wait"):
-                        actual_index, pixels = await next_item(prepared, decoder)
+                        actual_index, packed = await next_item(packed_queue, packer)
                     active_credit = True
-                    if hasattr(stream, "decode_prepare"):
-                        process = stream.push_frames_prepared if combined else stream.push_prepared
-                    else:
-                        process = stream.push_frames if combined else stream.push
-                    processing = asyncio.create_task(run(process, pixels, actual_index))
+                    process = stream.push_frames_packed if combined else stream.push_packed
+                    processing = asyncio.create_task(run(process, packed, actual_index))
                     frames, cut = await asyncio.shield(processing)
                     timing.processed += 1
-                    del pixels
+                    del packed
                     if not combined:
                         frames = [frames]
                     for frame in frames:
@@ -568,7 +604,7 @@ async def enhancement_socket(websocket: WebSocket):
                     active_credit = False
                 if output_index != output_count:
                     raise RuntimeError("Interpolation returned an incomplete output sequence.")
-                end = await next_item(prepared, decoder)
+                end = await next_item(packed_queue, packer)
                 if end is not None:
                     raise ValueError("Unexpected frames after the end of the sequence.")
                 complete = True
@@ -579,12 +615,16 @@ async def enhancement_socket(websocket: WebSocket):
                         receiver.cancel()
                     if not decoder.done():
                         decoder.cancel()
+                    if not packer.done():
+                        packer.cancel()
                     if not complete:
                         controller.stop()
                     with suppress(BaseException):
                         await receiver
                     with suppress(BaseException):
                         await decoder
+                    with suppress(BaseException):
+                        await packer
                     if processing is not None and not processing.done():
                         with suppress(Exception):
                             await asyncio.shield(processing)
@@ -595,7 +635,7 @@ async def enhancement_socket(websocket: WebSocket):
                         if active_credit:
                             budget.release()
                             active_credit = False
-                        for queue in (incoming, prepared):
+                        for queue in (incoming, prepared, packed_queue):
                             while not queue.empty():
                                 item = queue.get_nowait()
                                 if item is not None:
@@ -606,6 +646,8 @@ async def enhancement_socket(websocket: WebSocket):
         timing.status = "cancelled"
         controller.stop()
     except Exception as exc:
+        if failures and isinstance(exc, Cancelled):
+            exc = failures[0]
         with suppress(Exception):
             await websocket.send_json(dict(type="error", message=str(exc),
                 code=RECOVERY_CODE if isinstance(exc, WorkerLost) else None))
@@ -614,6 +656,8 @@ async def enhancement_socket(websocket: WebSocket):
             receiver.cancel()
             with suppress(BaseException):
                 await receiver
+        if pack_executor is not None:
+            pack_executor.shutdown(wait=True, cancel_futures=True)
         if cpu_executor is not None:
             cpu_executor.shutdown(wait=True, cancel_futures=True)
         if executor is not None:

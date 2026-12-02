@@ -99,6 +99,26 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(stream.timings.worker_timings['optical_flow_seconds'],.1)
         self.assertNotIn('input_conversion_seconds',stream.timings.worker_timings)
 
+    def test_packing_uses_source_guides_and_is_bypassed_without_vsr(self):
+        stream=module.EnhancementSequence(self.setup,JobController())
+        stream.open()
+        seen=[]
+        original=stream.guides.process
+        def observe(rgba):
+            seen.append((rgba.shape,int(rgba[0,0,0])))
+            return original(rgba)
+        with patch.object(stream.guides,'process',side_effect=observe):
+            stream.push(png((20,20,20,180)),0)
+            stream.push(png((245,245,245,180)),1)
+        stream.close()
+        self.assertEqual(seen,[((96,128,4),20),((96,128,4),245)])
+        self.assertEqual(Neural.instances[-1].resets,[True,True])
+        setup=dict(self.setup,target_width=128,target_height=96,frame_count=1)
+        stream=module.EnhancementSequence(setup,JobController()); stream.open()
+        with patch.object(module,'srgb_to_worker',side_effect=AssertionError('unexpected VSR packing')):
+            stream.push(png((20,20,20,180)),0)
+        stream.close()
+
     def test_neural_only_skips_vsr_and_new_sequence_starts_fresh(self):
         for _ in range(2):
             setup=dict(self.setup,target_width=128,target_height=96,frame_count=1)
@@ -129,6 +149,9 @@ class FakeSequence:
         self.closed=threading.Event(); self.entered=threading.Event(); self.threads=[]
         self.instances.append(self)
     def open(self): self.threads.append(threading.get_ident())
+    def decode_prepare(self,data): return data
+    def pack_prepared(self,data,index): return data
+    def push_packed(self,data,index): return self.push(data,index)
     def push(self,data,index):
         self.threads.append(threading.get_ident()); self.entered.set()
         if self.fail: raise RuntimeError('test renderer failure')
@@ -271,7 +294,7 @@ class SocketTests(unittest.TestCase):
                     return RealEnhancementSequence.decode_prepare(self,encoded)
                 finally:
                     if len(self.decode_threads) == 2: self.second_decoded.set()
-            def push_prepared(self, pixels, index):
+            def push_packed(self, pixels, index):
                 self.process_threads.append(threading.get_ident())
                 if index == 0:
                     self.entered.set()
@@ -316,6 +339,39 @@ class SocketTests(unittest.TestCase):
                     self.assertTrue(DecodeSequence.instances[-1].closed.wait(3))
                     self.assertEqual(ObservedBudget.instances[-1].frames,0)
                     self.assertLessEqual(ObservedBudget.instances[-1].peak_frames,2)
+
+    def test_ordered_packing_overlaps_blocked_native_processing(self):
+        class PackSequence(FakeSequence):
+            release=threading.Event(); second_packed=threading.Event()
+            pack_threads=[]; process_threads=[]
+            def pack_prepared(self,data,index):
+                self.pack_threads.append(threading.get_ident())
+                if index == 1: self.second_packed.set()
+                return data
+            def push_packed(self,data,index):
+                self.process_threads.append(threading.get_ident())
+                if index == 0:
+                    self.entered.set()
+                    if not self.release.wait(5): raise RuntimeError('test timeout')
+                return self.push(data,index)
+        FakeSequence.instances=[]; PackSequence.release.clear(); PackSequence.second_packed.clear()
+        PackSequence.pack_threads=[]; PackSequence.process_threads=[]
+        with patch.object(module,'EnhancementSequence',PackSequence):
+            try:
+                with self.connect() as socket:
+                    socket.send_json(self.setup); socket.receive_json()
+                    self.send_frame(socket,0)
+                    self.assertTrue(PackSequence.instances[-1].entered.wait(2))
+                    self.send_frame(socket,1)
+                    self.assertTrue(PackSequence.second_packed.wait(2))
+                    self.assertEqual(len(set(PackSequence.pack_threads)),1)
+                    self.assertNotEqual(PackSequence.pack_threads[0],PackSequence.process_threads[0])
+                    PackSequence.release.set()
+                    for index in range(2):
+                        self.assertEqual(socket.receive_json()['index'],index); socket.receive_bytes()
+                    socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
+            finally: PackSequence.release.set()
+        self.assertTrue(PackSequence.instances[-1].closed.wait(3))
 
     def test_one_output_per_input_same_worker_and_reusable_slot(self):
         for _ in range(2):
