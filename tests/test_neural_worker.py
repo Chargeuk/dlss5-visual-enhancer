@@ -101,6 +101,28 @@ class WorkerTests(unittest.TestCase):
             session.close()
         finally: session.abort()
 
+    def test_pipeline_packed_output_preserves_alpha_and_pts(self):
+        session=module.RemoteFrameSession(**self.kwargs,pipelined_frames=True)
+        try:
+            pixels=np.arange(64*64*4,dtype=np.uint32).astype(np.uint8).reshape(64,64,4)
+            ticket=session.prepare_frame(index=0,rgba=pixels,reset=True,pts=23)
+            destination=session._slots[ticket.slot][1]
+            packed=destination.view(np.uint8).reshape(-1)[:pixels.size].reshape(pixels.shape)
+            packed[:]=73
+            original=self.worker.call
+            def call(request,*args,**kwargs):
+                response=original(request,*args,**kwargs)
+                if request['op']=='evaluate_float': response['packed']=True
+                return response
+            with patch.object(self.worker,'call',side_effect=call): session.evaluate_frame(ticket)
+            result,pts=session.finish_frame(ticket)
+            np.testing.assert_array_equal(result[...,:3],73)
+            np.testing.assert_array_equal(result[...,3],pixels[...,3])
+            self.assertEqual(pts,23)
+            self.assertTrue(ticket.packed)
+            session.close()
+        finally: session.abort()
+
     def test_pipeline_order_and_failure_poison(self):
         session=module.RemoteFrameSession(**self.kwargs,pipelined_frames=True)
         try:

@@ -9,6 +9,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+try:
+    import cv2
+except ImportError:
+    cv2 = None
+
 from ..video.native import RTXVideoSession, probe_capabilities
 from ...core import app_log
 from ...core.disk_paths import OutputFile, prepare_output_dir
@@ -35,6 +40,29 @@ def _color_tables():
 
 _SRGB_TO_WORKER, _WORKER_TO_SRGB = _color_tables()
 
+# Four-channel LUT makes RGB conversion and opaque alpha one in-place pass.
+_WORKER_TO_SRGB_RGBA = np.empty((256, 1, 4), dtype=np.uint8)
+_WORKER_TO_SRGB_RGBA[:, 0, :3] = _WORKER_TO_SRGB[:, None]
+_WORKER_TO_SRGB_RGBA[:, 0, 3] = 255
+
+
+def _supports_in_place_lut():
+    if cv2 is None:
+        return False
+    # Check aliasing and the complete byte domain before ever touching a frame.
+    values = np.arange(256, dtype=np.uint8)
+    sample = np.repeat(values, 4).reshape(1, 256, 4)
+    try:
+        result = cv2.LUT(sample, _WORKER_TO_SRGB_RGBA, dst=sample)
+    except Exception:
+        return False
+    return (result is sample and
+            np.array_equal(sample[0, :, :3], np.repeat(_WORKER_TO_SRGB[:, None], 3, axis=1)) and
+            np.all(sample[..., 3] == 255))
+
+
+_IN_PLACE_LUT_AVAILABLE = _supports_in_place_lut()
+
 
 def srgb_to_worker(rgba):
     """The video pipeline uses BT.709 primaries with BT.470M (gamma 2.2) RGB."""
@@ -50,7 +78,7 @@ def srgb_to_worker(rgba):
     return np.ascontiguousarray(packed)
 
 
-def worker_to_srgb(data, width, height, alpha, *, in_place=False):
+def worker_to_srgb(data, width, height, alpha, *, in_place=False, timings=None):
     # The native sequence hands off a fresh bytearray; only its exclusive owner
     # may opt in to converting that buffer instead of copying the entire frame.
     if in_place and type(data) is not bytearray:
@@ -58,10 +86,19 @@ def worker_to_srgb(data, width, height, alpha, *, in_place=False):
     rgba = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 4)
     if not in_place:
         rgba = rgba.copy()
-    rgba[..., :3] = _WORKER_TO_SRGB[rgba[..., :3]]
-    if alpha is None:
+    use_lut = in_place and _IN_PLACE_LUT_AVAILABLE and rgba.size > 0 and rgba.flags.c_contiguous
+    stage = "vsr_output_lut" if use_lut else "vsr_output_numpy"
+    with timings.measure(stage) if timings is not None else nullcontext():
+        if use_lut:
+            # Never retry after an OpenCV failure: the destination may be partially changed.
+            result = cv2.LUT(rgba, _WORKER_TO_SRGB_RGBA, dst=rgba)
+            if result is not rgba:
+                raise RuntimeError("OpenCV did not preserve the in-place VSR buffer.")
+        else:
+            rgba[..., :3] = _WORKER_TO_SRGB[rgba[..., :3]]
+    if alpha is None and not use_lut:
         rgba[..., 3] = 255
-    else:
+    elif alpha is not None:
         with Image.fromarray(alpha) as mask:
             with mask.resize((width, height), Image.Resampling.LANCZOS) as scaled:
                 rgba[..., 3] = np.asarray(scaled)

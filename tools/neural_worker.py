@@ -96,12 +96,15 @@ def main():
                         raise ValueError('Invalid neural frame slot.')
                     session.native_settings.update(request['settings'])
                     started = time.perf_counter()
-                    session.evaluate_float(index=request['index'], source=slots[slot][0],
+                    packed_output = slots[slot][1].view(np.uint8).reshape(-1)[:slots[slot][0].shape[0] * slots[slot][0].shape[1] * 4].reshape(*slots[slot][0].shape[:2], 4)
+                    packed = session.evaluate_float(index=request['index'], source=slots[slot][0],
                                            destination=slots[slot][1], reset=request['reset'],
-                                           pts=request['pts'], motion=slots[slot][2] if request.get('has_motion') else None)
+                                           pts=request['pts'], motion=slots[slot][2] if request.get('has_motion') else None,
+                                           packed_destination=packed_output)
                     elapsed = time.perf_counter() - started
                     response = snapshot()
                     response['native_wall_seconds'] = elapsed
+                    response['packed'] = bool(packed)
                 elif op == 'mask':
                     session.update_composition_mask(request['selection'],request['feather'])
                     response = snapshot()
@@ -110,6 +113,7 @@ def main():
                     response = snapshot()
                     session = token = None
                     rgba = result = motion = None
+                    packed_output = None
                     slots.clear()
                     memory.close(); memory = None
                 else: raise ValueError('Unknown worker operation')

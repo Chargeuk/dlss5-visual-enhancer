@@ -88,6 +88,8 @@ class _SequenceTimings:
             for key in ("evaluation_wait_seconds", "input_transfer_seconds", "output_transfer_seconds",
                         "input_conversion_seconds", "output_conversion_seconds", "ipc_seconds", "native_wall_seconds", "optical_flow_seconds",
                         "stabilization_seconds", "slot_wait_seconds", "command_write_seconds", "reply_wait_seconds",
+                        "gpu_pack_seconds", "gpu_pack_success_count", "gpu_pack_fallback_count",
+                        "gpu_pack_download_bytes", "gpu_float_download_bytes",
                         *(f"host_{name}_seconds" for name in
                         ("grayscale", "flow", "warp", "confidence", "neighborhood", "blend"))):
                 value = timings.get(key)
@@ -104,6 +106,7 @@ class _SequenceTimings:
         groups = (("queue", "open", "input_wait", "cleanup"),
                   ("png_decode", "input_prepare", "guides", "host_grayscale", "host_flow"),
                   ("vsr_convert", "vsr_native", "neural_worker"),
+                  ("vsr_output_lut", "vsr_output_numpy"),
                   ("interpolation", "interpolation_guide_prepare", "interpolation_native_round_trip",
                    "interpolation_output_assembly", "png_encode", "output_send"),
                   ("neural_prepare", "neural_evaluate", "neural_finish"),
@@ -135,6 +138,11 @@ class _SequenceTimings:
                          ("grayscale", "flow", "warp", "confidence", "neighborhood", "blend")))
             fields = [f"{label}={self.worker_timings[key]:.3f}" for key, label in aliases if key in self.worker_timings]
             self.log("neural_reported_s " + " ".join(fields))
+            if "gpu_pack_seconds" in self.worker_timings:
+                t = self.worker_timings
+                self.log(f"neural_gpu_pack seconds={t['gpu_pack_seconds']:.3f} "
+                         f"success={int(t.get('gpu_pack_success_count', 0))} fallback={int(t.get('gpu_pack_fallback_count', 0))} "
+                         f"packed_bytes={int(t.get('gpu_pack_download_bytes', 0))} float_bytes={int(t.get('gpu_float_download_bytes', 0))}")
             handoff = (("slot_wait_seconds", "slot_wait"), ("command_write_seconds", "command_write"),
                        ("reply_wait_seconds", "reply_wait"))
             fields = [f"{label}={self.worker_timings[key]:.3f}" for key, label in handoff if key in self.worker_timings]
@@ -523,7 +531,8 @@ class EnhancementSequence:
         if worker_output is not None:
             with self.timings.measure("vsr_convert"):
                 if type(worker_output) is bytearray:
-                    rgba = worker_to_srgb(worker_output, *self.target, alpha, in_place=True)
+                    rgba = worker_to_srgb(worker_output, *self.target, alpha, in_place=True,
+                                          timings=self.timings)
                 else:
                     rgba = worker_to_srgb(worker_output, *self.target, alpha)
         return rgba, guide

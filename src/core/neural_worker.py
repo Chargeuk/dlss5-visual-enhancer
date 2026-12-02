@@ -188,6 +188,7 @@ class FrameTicket:
     pts: int
     has_motion: bool
     state: str = 'preparing'
+    packed: bool = False
 
 
 class RemoteFrameSession:
@@ -406,6 +407,7 @@ class RemoteFrameSession:
                 self._update(response)
                 self.sent += 1
                 self.next_index = self._evaluate_next = ticket.index + 1
+                ticket.packed = bool(response.get('packed', False))
                 ticket.state = 'evaluated'
             return ticket
         except BaseException as exc:
@@ -422,9 +424,13 @@ class RemoteFrameSession:
             started = time.perf_counter()
             _, destination, alpha, _ = self._slots[ticket.slot]
             result = np.empty((self.output_height, self.output_width, 4), np.uint8)
-            np.clip(destination, 0.0, 1.0, out=destination)
-            np.multiply(destination, 255.0, out=destination)
-            np.copyto(result[..., :3], destination, casting='unsafe')
+            if ticket.packed:
+                packed = destination.view(np.uint8).reshape(-1)[:result.size].reshape(result.shape)
+                np.copyto(result, packed)
+            else:
+                np.clip(destination, 0.0, 1.0, out=destination)
+                np.multiply(destination, 255.0, out=destination)
+                np.copyto(result[..., :3], destination, casting='unsafe')
             result[..., 3] = alpha
             elapsed = time.perf_counter() - started
             with self._slot_condition:

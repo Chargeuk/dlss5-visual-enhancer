@@ -1,0 +1,44 @@
+// Interleaved float RGB -> RGBA8. Match NumPy clip, float32 multiply and
+// truncating uint8 cast; NaN casts to zero. Alpha is restored from source on host.
+.version 6.0
+.target sm_30
+.address_size 64
+.visible .entry pack_rgb(.param .u64 src, .param .u64 dst, .param .u32 count) {
+.reg .pred %p, %nan;
+.reg .b32 %i, %n, %j, %v;
+.reg .b64 %s, %d, %off;
+.reg .f32 %x;
+ld.param.u64 %s, [src];
+ld.param.u64 %d, [dst];
+ld.param.u32 %n, [count];
+mov.u32 %i, %ctaid.x;
+mov.u32 %j, %ntid.x;
+mul.lo.u32 %i, %i, %j;
+mov.u32 %j, %tid.x;
+add.u32 %i, %i, %j;
+setp.ge.u32 %p, %i, %n;
+@%p bra DONE;
+mul.wide.u32 %off, %i, 12;
+add.u64 %s, %s, %off;
+mul.wide.u32 %off, %i, 4;
+add.u64 %d, %d, %off;
+mov.u32 %j, 0;
+LOOP:
+ld.global.f32 %x, [%s];
+setp.nan.f32 %nan, %x, %x;
+@%nan mov.f32 %x, 0f00000000;
+max.f32 %x, %x, 0f00000000;
+min.f32 %x, %x, 0f3f800000;
+mul.rn.f32 %x, %x, 0f437f0000;
+cvt.rzi.u32.f32 %v, %x;
+st.global.u8 [%d], %v;
+add.u64 %s, %s, 4;
+add.u64 %d, %d, 1;
+add.u32 %j, %j, 1;
+setp.lt.u32 %p, %j, 3;
+@%p bra LOOP;
+mov.u32 %v, 0;
+st.global.u8 [%d], %v;
+DONE:
+ret;
+}

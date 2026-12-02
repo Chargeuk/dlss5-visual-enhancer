@@ -322,6 +322,11 @@ class DLSSFrameSession:
             "evaluation_wait_seconds": 0.0,
             "output_transfer_seconds": 0.0,
             "output_conversion_seconds": 0.0,
+            "gpu_pack_seconds": 0.0,
+            "gpu_pack_success_count": 0,
+            "gpu_pack_fallback_count": 0,
+            "gpu_pack_download_bytes": 0,
+            "gpu_float_download_bytes": 0,
             "optical_flow_seconds": 0.0,
             "stabilization_seconds": 0.0,
             **{f"host_{name}_seconds": 0.0 for name in ("grayscale", "flow", "warp", "confidence", "neighborhood", "blend")},
@@ -722,7 +727,8 @@ class DLSSFrameSession:
         return output, int(pts)
 
     def evaluate_float(self, *, index: int, source: np.ndarray, destination: np.ndarray,
-                       reset: bool, pts: int, motion: np.ndarray | None = None) -> None:
+                       reset: bool, pts: int, motion: np.ndarray | None = None,
+                       packed_destination: np.ndarray | None = None) -> bool:
         """Evaluate owned float buffers in order, including host temporal stabilization."""
         if self.controller.cancel.is_set():
             raise Cancelled("Render stopped by user.")
@@ -736,6 +742,11 @@ class DLSSFrameSession:
             self._next_frame_index = int(index)
         if index != self._next_frame_index:
             raise ValueError("Neural Rendering frames must have consecutive uint32 indices.")
+        if packed_destination is not None and (packed_destination.dtype != np.uint8
+                or packed_destination.shape != (*shape[:2], 4) or not packed_destination.flags.c_contiguous):
+            raise ValueError("Packed output must be contiguous RGBA8 at final size.")
+        use_packing = packed_destination is not None and self.gpu_mode and not self._host_stabilizer_enabled
+        packed = False
         previous_input, previous_output = self._input_float, self._output_float
         self._input_float, self._output_float = source, destination
         try:
@@ -750,6 +761,7 @@ class DLSSFrameSession:
                         bool(reset),
                         self._mask_host,
                         self._cuda_mask,
+                        **({"packed_destination": packed_destination} if use_packing else {}),
                     )
                 except NeuralBridgeError:
                     # GPU ON is a strict policy. Never retry through host staging.
@@ -757,6 +769,12 @@ class DLSSFrameSession:
                 self.process_timings["input_transfer_seconds"] += upload
                 self.process_timings["evaluation_wait_seconds"] += evaluate
                 self.process_timings["output_transfer_seconds"] += download
+                if use_packing:
+                    pack = self._cuda_buffers.last_pack
+                    packed = bool(pack["packed"])
+                    self.process_timings["gpu_pack_seconds"] += pack["pack_seconds"]
+                    self.process_timings["gpu_pack_success_count" if packed else "gpu_pack_fallback_count"] += 1
+                self.process_timings["gpu_pack_download_bytes" if packed else "gpu_float_download_bytes"] += (packed_destination.nbytes if packed else destination.nbytes)
             else:
                 evaluate = BRIDGE_MANAGER.process_host(
                     self._input_float, self._output_float, self._host_bridge_settings, bool(reset),
@@ -768,7 +786,7 @@ class DLSSFrameSession:
 
             transferred = self._input_float.nbytes
             self.diagnostics.upload_bytes += transferred
-            self.diagnostics.download_bytes += self._output_float.nbytes
+            self.diagnostics.download_bytes += packed_destination.nbytes if packed else self._output_float.nbytes
             self.diagnostics.frames += 1
             self.diagnostics.feature_evaluations += int(self.native_settings.get("nr_passes", 1))
             self.diagnostics.scene_resets += int(reset and index != 0)
@@ -784,6 +802,7 @@ class DLSSFrameSession:
                         "reset": bool(reset),
                         "ngx_result": "0x00000001",
                         "memory_path": self.diagnostics.memory_path,
+                        "packed": packed,
                     },
                     sort_keys=True,
                     separators=(",", ":"),
@@ -791,6 +810,7 @@ class DLSSFrameSession:
             )
             if len(self._logs) > 500:
                 del self._logs[: len(self._logs) - 500]
+            return packed
         finally:
             self._input_float, self._output_float = previous_input, previous_output
 

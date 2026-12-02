@@ -343,6 +343,8 @@ class _CudaDriver:
         self.device = int(device.value)
         self.context = context
         self.closed = False
+        self._pack_module = None
+        self._pack_function = None
 
     def _bind(self, name: str, argtypes: list[Any]) -> Any:
         function = getattr(self.lib, name)
@@ -416,10 +418,37 @@ class _CudaDriver:
         self.activate()
         self._check(self.cuCtxSynchronize(), "cuCtxSynchronize")
 
+    def pack_rgb(self, source: int, destination: int, pixels: int) -> None:
+        """Pack interleaved FP32 RGB into RGBA8 in the retained primary context."""
+        self.activate()
+        if self._pack_function is None:
+            self._bind("cuModuleLoadData", [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p])
+            self._bind("cuModuleGetFunction", [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p])
+            self._bind("cuModuleUnload", [ctypes.c_void_p])
+            self._bind("cuLaunchKernel", [ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p])
+            ptx = ctypes.create_string_buffer(Path(__file__).with_name("pack_rgb.ptx").read_bytes())
+            module = ctypes.c_void_p()
+            self._check(self.cuModuleLoadData(ctypes.byref(module), ptx), "cuModuleLoadData")
+            try:
+                function = ctypes.c_void_p()
+                self._check(self.cuModuleGetFunction(ctypes.byref(function), module, b"pack_rgb"), "cuModuleGetFunction")
+            except Exception:
+                self.cuModuleUnload(module)
+                raise
+            self._pack_module, self._pack_function = module, function
+        src, dst, count = ctypes.c_uint64(source), ctypes.c_uint64(destination), ctypes.c_uint(pixels)
+        args = (ctypes.c_void_p * 3)(ctypes.addressof(src), ctypes.addressof(dst), ctypes.addressof(count))
+        self._check(self.cuLaunchKernel(self._pack_function, (pixels + 255) // 256, 1, 1, 256, 1, 1, 0, None, args, None), "cuLaunchKernel")
+        self.synchronize()
+
     def close(self) -> None:
         if self.closed:
             return
         try:
+            if self._pack_module is not None:
+                self.activate()
+                self._check(self.cuModuleUnload(self._pack_module), "cuModuleUnload")
+                self._pack_module = self._pack_function = None
             self.deactivate()
         finally:
             self._check(
@@ -437,6 +466,8 @@ class CudaFrameBuffers:
     input_pointer: int
     output_pointer: int
     closed: bool = False
+    packed_pointer: int = 0
+    last_pack: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def create(cls, driver: _CudaDriver, width: int, height: int) -> "CudaFrameBuffers":
@@ -455,6 +486,7 @@ class CudaFrameBuffers:
             return
         try:
             self.driver.synchronize()
+            self.driver.free(self.packed_pointer)
             self.driver.free(self.output_pointer)
             self.driver.free(self.input_pointer)
             self.input_pointer = 0
@@ -1560,6 +1592,7 @@ class NeuralBridgeManager:
         reset: bool,
         mask: np.ndarray | None = None,
         cuda_mask: CudaMaskBuffer | None = None,
+        packed_destination: np.ndarray | None = None,
     ) -> tuple[float, float, float]:
         with self._lock:
             self._guard_poison()
@@ -1593,10 +1626,36 @@ class NeuralBridgeManager:
                     f"CUDA/D3D12 Neural Rendering failed: {detail}. Switch GPU OFF to "
                     "use host staging."
                 )
+            # Native interop may finish on another stream. Preserve the original
+            # context barrier before the pack kernel reads the evaluated output.
             download_started = time.perf_counter()
             buffers.driver.synchronize()
-            buffers.driver.download(destination, buffers.output_pointer)
             download_seconds = time.perf_counter() - download_started
+            buffers.last_pack = {"packed": False, "attempted": packed_destination is not None, "pack_seconds": 0.0}
+            if packed_destination is not None:
+                pack_started = time.perf_counter()
+                try:
+                    if not buffers.packed_pointer:
+                        buffers.packed_pointer = buffers.driver.alloc(packed_destination.nbytes)
+                    buffers.driver.pack_rgb(buffers.output_pointer, buffers.packed_pointer, source.shape[0] * source.shape[1])
+                    buffers.last_pack["packed"] = True
+                except (NeuralBridgeError, OSError, AttributeError):
+                    # Preserve the evaluated float output and native history on fallback.
+                    buffers.last_pack["packed"] = False
+                finally:
+                    buffers.last_pack["pack_seconds"] = time.perf_counter() - pack_started
+            download_started = time.perf_counter()
+            if buffers.last_pack["packed"]:
+                try:
+                    buffers.driver.download(packed_destination, buffers.packed_pointer)
+                except (NeuralBridgeError, OSError):
+                    # The host view can alias destination; the full float read
+                    # overwrites any partial packed transfer.
+                    buffers.last_pack["packed"] = False
+                    buffers.driver.download(destination, buffers.output_pointer)
+            else:
+                buffers.driver.download(destination, buffers.output_pointer)
+            download_seconds += time.perf_counter() - download_started
             return upload_seconds, evaluate_seconds, download_seconds
 
 
