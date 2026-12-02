@@ -1,10 +1,12 @@
 import asyncio
 import io
+import gc
 import os
 import tempfile
 import threading
 import time
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -385,6 +387,34 @@ class DirectSequenceTests(unittest.TestCase):
             if timer.is_alive():
                 timer.join()
         self.assertEqual({p.name for p in stage.iterdir()}, {'.vts-probe'})
+
+    def test_jpeg_pool_releases_written_artifacts_before_waiting_for_next_frame(self):
+        stage, token = self.stage()
+        setup = self.setup_direct(stage, token, format='jpg', tail_indices=[])
+        setup.update(frame_count=2, enable_frame_interpolation=False)
+        original = direct_output.DirectOutput.prepare_jpeg
+        references = []
+        class Artifacts:
+            def __init__(self, files):
+                self.files = files
+            def __iter__(self):
+                return iter(self.files)
+        def prepare(writer, index, rgba):
+            artifacts = Artifacts(original(writer, index, rgba))
+            references.append(weakref.ref(artifacts))
+            return artifacts
+        with patch.object(direct_output.DirectOutput, 'prepare_jpeg', new=prepare), \
+             TestClient(self.app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+            socket.send_json(setup); socket.receive_json()
+            socket.send_json(dict(type='direct_confirm')); socket.receive_json()
+            self.frame(socket, 0, 20)
+            self.assertEqual(socket.receive_json()['type'], 'frame_done')
+            gc.collect()
+            self.assertIsNone(references[0]())
+            self.frame(socket, 1, 30)
+            self.assertEqual(socket.receive_json()['type'], 'frame_done')
+            socket.send_json(dict(type='end'))
+            self.assertEqual(socket.receive_json()['type'], 'done')
 
 if __name__ == '__main__':
     unittest.main()

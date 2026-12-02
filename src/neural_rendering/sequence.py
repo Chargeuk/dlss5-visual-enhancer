@@ -973,7 +973,7 @@ async def enhancement_socket(websocket: WebSocket):
                     waiting = set(pending)
                     if source is not None:
                         waiting.add(source)
-                    done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                    done, not_done = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
                     # One disk owner commits whichever prepared frame finishes first.
                     for future in done & pending.keys():
                         output_index, index, cut, first, last, lease, started = pending.pop(future)
@@ -999,6 +999,9 @@ async def enhancement_socket(websocket: WebSocket):
                             frames.extend((index, frame, cut, i == 0, i == count - 1, lease)
                                           for i, frame in enumerate(output_frames))
                             del item, value, output_frames
+                    # Futures retain their result bytes; drop this batch before admitting more jobs.
+                    future = None
+                    del done, waiting, not_done
             except BaseException as exc:
                 if not isinstance(exc, asyncio.CancelledError) and not any(exc is prior for prior in failures):
                     failures.append(exc)
