@@ -251,13 +251,15 @@ def validate_setup(value):
         raise ValueError("VTS temporal enhancement protocol version 1, 2 or 3 is required.")
     allowed = {"version", "width", "height", "target_width", "target_height", "frame_count",
                "channels", "enable_neural_rendering", "vsr_quality", "parameters", "timeout_seconds", "queue_status",
-               "enable_frame_interpolation", "interpolation_multiplier"}
+               "enable_frame_interpolation", "interpolation_multiplier", "gpu_stabilization"}
     if value["version"] == 3:
         allowed.add("direct_output")
         if "direct_output" not in value:
             raise ValueError("Protocol version 3 requires direct output settings.")
     if value.keys() - allowed:
         raise ValueError("Unknown sequence settings.")
+    if not isinstance(value.get("gpu_stabilization", False), bool):
+        raise ValueError("gpu_stabilization must be a boolean.")
     enabled = value.get("enable_frame_interpolation", False)
     if not isinstance(enabled, bool):
         raise ValueError("enable_frame_interpolation must be a boolean.")
@@ -315,6 +317,9 @@ class EnhancementSequence:
         self.pack_index = 0
         self.scene_cuts = 0
         self.stats = {}
+        self.stabilization_backend = "disabled"
+        self.stabilization_fallback_reason = None
+        self._neural_kwargs = None
         self.timings = _SequenceTimings()
 
     def open(self):
@@ -344,14 +349,44 @@ class EnhancementSequence:
             gpu = resolve_runtime_ai_gpu(prepared.gpus, prepared.runtime_bundle, gpu_uuid)
             options = ConversionOptions(**self.setup.get("parameters", {}))
             factor, mode = resolve_upscaling_mode(1.0)
-            self.neural = DLSSFrameSession(input_width=self.target[0], input_height=self.target[1],
+            self._neural_kwargs = dict(input_width=self.target[0], input_height=self.target[1],
                 output_width=self.target[0], output_height=self.target[1],
                 frame_count=self.setup["frame_count"], warmup_frames=0, factor=factor, mode=mode,
                 native_settings=resolve_native_settings(options), gpu=gpu,
                 runtime_bundle=prepared.runtime_bundle, controller=self.controller,
                 recover_reset_frames=False)
+            enabled = float(self._neural_kwargs["native_settings"].get("shimmer_suppression", 0.0)) > 0
+            requested = enabled and self.setup.get("gpu_stabilization", False)
+            self.stabilization_backend = ("native_gpu_residual" if requested else
+                "host_final_composed_residual" if enabled else "disabled")
+            if requested:
+                self._neural_kwargs["gpu_stabilization"] = True
+            try:
+                self.neural = DLSSFrameSession(**self._neural_kwargs)
+            except Exception as exc:
+                if not requested or self.controller.cancel.is_set():
+                    raise
+                self._fallback_stabilization(exc)
             # Detect cuts from source frames, before model-created changes.
             self.guides = TemporalGuideGenerator(*self.reduced)
+
+    def _fallback_stabilization(self, exc):
+        # Only frame zero is replayable here; never splice two temporal histories.
+        if self.neural is not None:
+            with suppress(Exception):
+                self.neural.abort()
+            self.neural = None
+        self._neural_kwargs.pop("gpu_stabilization", None)
+        self.stabilization_fallback_reason = str(exc) or type(exc).__name__
+        self.stabilization_backend = "host_final_composed_residual"
+        self.timings.log(f"GPU stabilization unavailable; using host: {self.stabilization_fallback_reason}")
+        self.neural = DLSSFrameSession(**self._neural_kwargs)
+
+    def stabilization_info(self):
+        info = {"stabilization_backend": self.stabilization_backend}
+        if self.stabilization_fallback_reason:
+            info["stabilization_fallback_reason"] = self.stabilization_fallback_reason
+        return info
 
     def encode(self, rgba):
         with self.timings.measure("png_encode"):
@@ -455,9 +490,19 @@ class EnhancementSequence:
         rgba, guide = value
         if self.neural is not None:
             with self.timings.measure("neural_worker"):
-                rgba, _ = self.neural.process(index=index, rgba=rgba, reset=guide.reset, pts=index)
-            if index == 0:
-                verify_feature_18(self.neural.bridge_logs, self.neural.structured_status())
+                try:
+                    result, _ = self.neural.process(index=index, rgba=rgba, reset=guide.reset, pts=index)
+                    if index == 0:
+                        verify_feature_18(self.neural.bridge_logs, self.neural.structured_status())
+                except Exception as exc:
+                    if self.stabilization_backend != "native_gpu_residual" or self.controller.cancel.is_set():
+                        raise
+                    if index:
+                        raise RuntimeError("GPU stabilization failed after output began; restart the sequence from frame zero.") from exc
+                    self._fallback_stabilization(exc)
+                    result, _ = self.neural.process(index=index, rgba=rgba, reset=guide.reset, pts=index)
+                    verify_feature_18(self.neural.bridge_logs, self.neural.structured_status())
+                rgba = result
         cut = bool(index and guide is not None and guide.reset)
         self.scene_cuts += int(cut)
         self.next_index += 1
@@ -787,8 +832,9 @@ async def enhancement_socket(websocket: WebSocket):
                         timing.processed += 1
                     if direct is None:
                         with timing.measure("output_send"):
+                            metadata = stream.stabilization_info() if output_index == 0 and setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info") else {}
                             await asyncio.wait_for(websocket.send_json(dict(type="enhanced", index=output_index,
-                                bytes=len(output), scene_cut=cut)), timeout)
+                                bytes=len(output), scene_cut=cut, **metadata)), timeout)
                             for offset in range(0, len(output), CHUNK_BYTES):
                                 chunk = output[offset:offset + CHUNK_BYTES]
                                 await asyncio.wait_for(websocket.send_bytes(chunk), timeout)
@@ -803,9 +849,9 @@ async def enhancement_socket(websocket: WebSocket):
                         if direct is not None:
                             with timing.measure("output_send"):
                                 await asyncio.wait_for(websocket.send_json(dict(type="frame_done", index=actual_index,
-                                                                               written=output_index)), timeout)
+                                                                               written=output_index, **(stream.stabilization_info() if actual_index == 0 and setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info") else {}))), timeout)
                         elif combined:
-                            await asyncio.wait_for(websocket.send_json(dict(type="frame_done", index=actual_index)), timeout)
+                            await asyncio.wait_for(websocket.send_json(dict(type="frame_done", index=actual_index, **(stream.stabilization_info() if actual_index == 0 and setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info") else {}))), timeout)
                         active_credit.release()
                     active_credit = None
                 if output_index != output_count:
@@ -862,6 +908,8 @@ async def enhancement_socket(websocket: WebSocket):
                 ready = dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
                     output_count=output_count, width=setup["target_width"], height=setup["target_height"],
                     channels=setup["channels"])
+                if setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info"):
+                    ready.update(stream.stabilization_info())
                 if direct is not None:
                     ready["direct_output"] = True
                 await websocket.send_json(ready)
@@ -910,6 +958,8 @@ async def enhancement_socket(websocket: WebSocket):
                             if item is not None:
                                 item[5].release()
         done = dict(type="done", stats=stream.stats)
+        if setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info"):
+            done.update(stream.stabilization_info())
         if direct is not None:
             done["direct_output"] = dict(count=output_count, width=setup["target_width"], height=setup["target_height"],
                                          channels=3 if direct.format == "jpg" else setup["channels"])

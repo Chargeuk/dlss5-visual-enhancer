@@ -144,6 +144,37 @@ class ProcessingTests(unittest.TestCase):
         self.assertFalse(VSR.instances)
         self.assertEqual([session.resets for session in Neural.instances],[[True],[True]])
 
+    def test_gpu_backend_falls_back_before_first_output_and_never_midstream(self):
+        class FailingNeural(Neural):
+            def process(self, *, index, rgba, reset, pts):
+                if self.settings.get("gpu_stabilization") and index == self.failure_index:
+                    raise RuntimeError("native stabilization unavailable")
+                return super().process(index=index, rgba=rgba, reset=reset, pts=pts)
+        setup = dict(self.setup, gpu_stabilization=True)
+        with patch.object(module, "DLSSFrameSession", FailingNeural):
+            FailingNeural.failure_index = 0
+            stream = module.EnhancementSequence(module.validate_setup(setup), JobController())
+            stream.open()
+            self.assertEqual(stream.stabilization_backend, "native_gpu_residual")
+            stream.push(png((20,20,20,255)), 0)
+            self.assertEqual(stream.stabilization_backend, "host_final_composed_residual")
+            self.assertIn("unavailable", stream.stabilization_fallback_reason)
+            self.assertTrue(Neural.instances[-2].closed)
+            self.assertNotIn("gpu_stabilization", Neural.instances[-1].settings)
+            stream.close()
+            FailingNeural.failure_index = 1
+            stream = module.EnhancementSequence(setup, JobController()); stream.open()
+            stream.push(png((20,20,20,255)), 0)
+            with self.assertRaisesRegex(RuntimeError, "restart the sequence"):
+                stream.push(png((21,21,21,255)), 1)
+            stream.close(abort=True)
+
+    def test_gpu_setup_is_boolean_and_independent_of_protocol(self):
+        for version in (1, 2):
+            self.assertTrue(module.validate_setup(dict(self.setup, version=version, gpu_stabilization=True))["gpu_stabilization"])
+        with self.assertRaisesRegex(ValueError, "gpu_stabilization"):
+            module.validate_setup(dict(self.setup, gpu_stabilization=1))
+
     def test_rejects_hdr_outer_iterations_bad_dimensions_and_wrong_png(self):
         for override in [dict(parameters={'iterations':2}),dict(parameters={'nr_passes':5}),
                          dict(channels=2),dict(target_width=32),dict(width=True)]:

@@ -282,6 +282,7 @@ class DLSSFrameSession:
         controller: JobController,
         cuda_video: bool = False,
         composition_mask: object | None = None,
+        gpu_stabilization: bool = False,
     ) -> None:
         del input_width, input_height, warmup_frames
         if frame_count is not None and (
@@ -343,8 +344,11 @@ class DLSSFrameSession:
         self._shimmer_suppression = float(
             native_settings.get("shimmer_suppression", 0.0)
         )
+        if gpu_stabilization and not self.gpu_mode:
+            raise ValueError("GPU stabilization requires Neural Rendering GPU mode.")
         self._host_stabilizer_enabled = bool(
-            not self.cuda_video
+            not gpu_stabilization
+            and not self.cuda_video
             and self._input_float is not None
             and self._shimmer_suppression > 0.0
         )
@@ -410,7 +414,7 @@ class DLSSFrameSession:
                 "stabilizer_backend": (
                     "host_final_composed_residual"
                     if self._host_stabilizer_enabled
-                    else "native_gpu_residual"
+                    else ("native_gpu_residual" if self._shimmer_suppression > 0.0 else "disabled")
                 ),
             },
         }
@@ -468,6 +472,8 @@ class DLSSFrameSession:
         ):
             self._temporal_status_cache = current_temporal
         temporal.update(self._temporal_status_cache)
+        # Preserve the actual native counter separately from compatibility estimates.
+        temporal["native_stabilized_frames"] = int(self._temporal_status_cache.get("stabilized_frames", 0))
         if self._host_stabilizer_enabled:
             temporal["stabilizer_backend"] = "host_final_composed_residual"
             temporal["optical_flow_seconds"] = float(
