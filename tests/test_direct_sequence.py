@@ -108,6 +108,30 @@ class DirectSequenceTests(unittest.TestCase):
                                         item['quality']==(100 if quality==101 else quality) for item in saved))
                 self.assertFalse((stage / '.vts-context-000001.png').exists())
 
+    def test_done_is_sent_with_only_protocol_files_even_if_tempfile_is_named(self):
+        stage,token=self.stage()
+        setup=self.setup_direct(stage,token,tail_indices=[0])
+        setup.update(frame_count=1,enable_frame_interpolation=False)
+        original_send=sequence.WebSocket.send_json
+        named_tempfile=tempfile.NamedTemporaryFile
+        sets_at_done=[]
+        def named_journal(*args,**kwargs):
+            return named_tempfile(*args,**kwargs,delete=True)
+        async def observe_send(socket,message):
+            if message.get('type') == 'done':
+                sets_at_done.append({entry.name for entry in stage.iterdir()})
+            return await original_send(socket,message)
+        with patch.object(direct_output.tempfile,'TemporaryFile',side_effect=named_journal), \
+             patch.object(sequence.WebSocket,'send_json',new=observe_send):
+            with TestClient(self.app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                socket.send_json(setup); self.assertEqual(socket.receive_json()['type'],'direct_ready')
+                socket.send_json(dict(type='direct_confirm')); self.assertEqual(socket.receive_json()['type'],'ready')
+                self.frame(socket,0,20)
+                self.assertEqual(socket.receive_json(),dict(type='frame_done',index=0,written=1))
+                socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
+        self.assertEqual(sets_at_done,[{'.vts-probe','.vts-reply',
+            '.vts-context-000000.png','mapped_list_000001_000007.png'}])
+
     def test_disabled_interpolation_uses_v3_acknowledgements(self):
         stage,token=self.stage()
         setup=self.setup_direct(stage,token,tail_indices=[1])

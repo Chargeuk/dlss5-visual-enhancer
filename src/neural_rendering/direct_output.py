@@ -175,8 +175,9 @@ class DirectOutput:
                 current = os.fstat(source.fileno())
             if (data != token.encode('ascii') or (current.st_dev, current.st_ino) != (marker_info.st_dev, marker_info.st_ino)):
                 raise ValueError('Direct output probe does not match.')
-            # File identities stream to disk rather than growing with clip length.
-            self.journal = tempfile.TemporaryFile(mode='w+t', encoding='utf-8', dir=self.directory)
+            # Keep the bounded journal private: Windows temporary files are visible
+            # until close and must not appear in the client's completed stage.
+            self.journal = tempfile.TemporaryFile(mode='w+t', encoding='utf-8')
             with self._create('.vts-reply') as reply:
                 reply.write(data)
         except BaseException:
