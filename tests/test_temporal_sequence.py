@@ -517,7 +517,7 @@ class SocketTests(unittest.TestCase):
                 self.assertEqual(len(set(NeuralSequence.owner_threads)),1)
                 self.assertTrue(NeuralSequence.instances[-1].closed.wait(3))
 
-    def test_one_output_per_input_same_worker_and_reusable_slot(self):
+    def test_ordered_encoder_worker_and_reusable_slot(self):
         for _ in range(2):
             with self.connect() as socket:
                 socket.send_json(self.setup)
@@ -530,7 +530,10 @@ class SocketTests(unittest.TestCase):
                 socket.send_json(dict(type='end'))
                 self.assertEqual(socket.receive_json()['type'],'done')
                 self.assertTrue(FakeSequence.instances[-1].closed.is_set())
-                self.assertEqual(len(set(FakeSequence.instances[-1].threads)),1)
+                threads=FakeSequence.instances[-1].threads
+                self.assertEqual(threads[0],threads[-1])
+                self.assertEqual(threads[1],threads[2])
+                self.assertNotEqual(threads[0],threads[1])
 
     def test_disconnect_during_processing_releases_slot_after_worker_finishes(self):
         FakeSequence.block=True

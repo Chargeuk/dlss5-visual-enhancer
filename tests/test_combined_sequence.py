@@ -211,6 +211,37 @@ class CombinedTests(unittest.TestCase):
         self.assertEqual(len(TrackedInterpolation.owners),4)
         self.assertEqual(len(set(TrackedInterpolation.owners)),1)
 
+    def test_encoding_emits_first_frame_before_whole_interval_is_encoded(self):
+        entered=threading.Event(); release=threading.Event(); calls=[]
+        original_encode=sequence.encode_frame
+        def slow_encode(*args):
+            calls.append(threading.get_ident())
+            if len(calls)==3:
+                entered.set()
+                if not release.wait(5): raise RuntimeError('test timeout')
+            return original_encode(*args)
+        app=Starlette(routes=[WebSocketRoute('/vts/enhance_sequence',sequence.enhancement_socket)])
+        with patch.object(sequence,'encode_frame',side_effect=slow_encode):
+            try:
+                with TestClient(app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                    socket.send_json(dict(self.setup,frame_count=2)); socket.receive_json()
+                    data=temporal.png((20,20,20,180))
+                    socket.send_json(dict(type='frame',index=0,bytes=len(data))); socket.send_bytes(data)
+                    header=socket.receive_json(); socket.receive_bytes()
+                    self.assertEqual(header['index'],0)
+                    self.assertEqual(socket.receive_json(),dict(type='frame_done',index=0))
+                    socket.send_json(dict(type='frame',index=1,bytes=len(data))); socket.send_bytes(data)
+                    self.assertTrue(entered.wait(2))
+                    header=socket.receive_json(); socket.receive_bytes()
+                    self.assertEqual(header['index'],1)
+                    release.set()
+                    header=socket.receive_json(); socket.receive_bytes()
+                    self.assertEqual(header['index'],2)
+                    self.assertEqual(socket.receive_json(),dict(type='frame_done',index=1))
+                    socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
+            finally: release.set()
+        self.assertEqual(len(set(calls)),1)
+
     def test_combined_rgb_output_has_no_added_alpha_channel(self):
         stream=sequence.CombinedEnhancementSequence(dict(self.setup,channels=3,frame_count=2),JobController())
         stream.open()
