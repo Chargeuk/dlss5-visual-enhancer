@@ -117,6 +117,9 @@ class ProcessingTests(unittest.TestCase):
         with self.assertRaises(ValueError): stream.push(png('red'),1)
 
 
+RealEnhancementSequence = module.EnhancementSequence
+
+
 class FakeSequence:
     instances=[]
     block=False
@@ -248,6 +251,69 @@ class SocketTests(unittest.TestCase):
                     finally:
                         BlockedSequence.release.set()
                     self.assertTrue(BlockedSequence.instances[-1].closed.wait(3))
+                    self.assertEqual(ObservedBudget.instances[-1].frames,0)
+                    self.assertLessEqual(ObservedBudget.instances[-1].peak_frames,2)
+
+    def test_ordered_decode_overlaps_slow_processing_and_failure_releases_credits(self):
+        class DecodeSequence(FakeSequence):
+            release=threading.Event()
+            second_decoded=threading.Event()
+            decode_threads=[]
+            process_threads=[]
+            def __init__(self,setup,controller):
+                super().__init__(setup,controller)
+                self.setup=setup
+                self.size=(setup['width'],setup['height'])
+                self.reduced=self.size
+            def decode_prepare(self, encoded):
+                self.decode_threads.append(threading.get_ident())
+                try:
+                    return RealEnhancementSequence.decode_prepare(self,encoded)
+                finally:
+                    if len(self.decode_threads) == 2: self.second_decoded.set()
+            def push_prepared(self, pixels, index):
+                self.process_threads.append(threading.get_ident())
+                if index == 0:
+                    self.entered.set()
+                    if not self.release.wait(5): raise RuntimeError('test timeout')
+                return self.png_output,False
+        DecodeSequence.png_output=self.png
+        class ObservedBudget(module._FrameBudget):
+            instances=[]
+            def __init__(self,*args):
+                super().__init__(*args); self.instances.append(self)
+        for malformed in (False,True):
+            with self.subTest(malformed=malformed):
+                FakeSequence.instances=[]; ObservedBudget.instances=[]
+                DecodeSequence.release.clear(); DecodeSequence.second_decoded.clear()
+                DecodeSequence.decode_threads=[]; DecodeSequence.process_threads=[]
+                with patch.object(module,'EnhancementSequence',DecodeSequence), \
+                     patch.object(module,'_FrameBudget',ObservedBudget):
+                    try:
+                        with self.connect() as socket:
+                            socket.send_json(self.setup); socket.receive_json()
+                            self.send_frame(socket,0)
+                            self.assertTrue(DecodeSequence.instances[-1].entered.wait(2))
+                            if malformed:
+                                socket.send_json(dict(type='frame',index=1,bytes=3)); socket.send_bytes(b'bad')
+                            else:
+                                self.send_frame(socket,1)
+                            self.assertTrue(DecodeSequence.second_decoded.wait(2))
+                            self.assertNotEqual(DecodeSequence.decode_threads[0],DecodeSequence.process_threads[0])
+                            self.assertEqual(len(set(DecodeSequence.decode_threads)),1)
+                            DecodeSequence.release.set()
+                            self.assertEqual(socket.receive_json()['type'],'enhanced')
+                            socket.receive_bytes()
+                            if malformed:
+                                self.assertEqual(socket.receive_json()['type'],'error')
+                            else:
+                                self.assertEqual(socket.receive_json()['index'],1)
+                                socket.receive_bytes()
+                                socket.send_json(dict(type='end'))
+                                self.assertEqual(socket.receive_json()['type'],'done')
+                    finally:
+                        DecodeSequence.release.set()
+                    self.assertTrue(DecodeSequence.instances[-1].closed.wait(3))
                     self.assertEqual(ObservedBudget.instances[-1].frames,0)
                     self.assertLessEqual(ObservedBudget.instances[-1].peak_frames,2)
 
