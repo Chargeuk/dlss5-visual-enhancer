@@ -517,6 +517,22 @@ class SocketTests(unittest.TestCase):
                 self.assertEqual(len(set(NeuralSequence.owner_threads)),1)
                 self.assertTrue(NeuralSequence.instances[-1].closed.wait(3))
 
+    def test_short_and_long_streams_keep_admission_bounded(self):
+        for count in (2,30):
+            with self.subTest(count=count), patch.object(module.app_log,'info') as log:
+                with self.connect() as socket:
+                    socket.send_json(dict(self.setup,frame_count=count)); socket.receive_json()
+                    for index in range(count):
+                        self.send_frame(socket,index)
+                        self.assertEqual(socket.receive_json()['index'],index)
+                        socket.receive_bytes()
+                    socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
+                lines=[call.args[1] for call in log.call_args_list]
+                self.assertTrue(any('remaining_items=0 remaining_bytes=0' in line for line in lines))
+                self.assertTrue(any('receive_peak ' in line and 'remaining=0' in line for line in lines))
+                end=next(line for line in lines if 'end status=complete' in line)
+                self.assertIn(f'received={count}/{count} processed={count} sent={count}/{count}',end)
+
     def test_ordered_encoder_worker_and_reusable_slot(self):
         for _ in range(2):
             with self.connect() as socket:

@@ -1,4 +1,6 @@
+import asyncio
 import io
+import inspect
 import threading
 import unittest
 from fractions import Fraction
@@ -138,7 +140,14 @@ class CombinedTests(unittest.TestCase):
         setup=dict(self.setup,frame_count=2,interpolation_multiplier=2)
         payload=temporal.png((20,20,20,180))
         output_bytes=0
-        with patch.object(sequence.app_log,'info') as log:
+        wait_sites=[]
+        original_record=sequence._SequenceTimings.record
+        def record(timings,name,duration):
+            if name == 'input_wait':
+                wait_sites.append(any(frame.function == 'stage_frames' for frame in inspect.stack()))
+            return original_record(timings,name,duration)
+        with patch.object(sequence.app_log,'info') as log, \
+             patch.object(sequence._SequenceTimings,'record',new=record):
             with TestClient(app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
                 socket.send_json(setup); self.assertEqual(socket.receive_json()['output_count'],3)
                 for index in range(2):
@@ -162,6 +171,7 @@ class CombinedTests(unittest.TestCase):
         self.assertRegex(stage, r'output_send=[0-9.]+/3/[0-9.]+')
         waits=next(line for line in lines if 'input_wait=' in line)
         self.assertRegex(waits, r'input_wait=[0-9.]+/2/[0-9.]+')
+        self.assertEqual(wait_sites,[True,True])
         self.assertTrue(any('input_prepare=' in line for line in lines))
         self.assertTrue(all(len(line)<300 for line in lines))
 
@@ -241,6 +251,88 @@ class CombinedTests(unittest.TestCase):
                     socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
             finally: release.set()
         self.assertEqual(len(set(calls)),1)
+
+    def test_feature_matrix_preserves_v1_v2_order_and_alpha(self):
+        app=Starlette(routes=[WebSocketRoute('/vts/enhance_sequence',sequence.enhancement_socket)])
+        for vsr in (False,True):
+            for neural in (False,True):
+                for interpolate in (False,True):
+                    for version in ((2,) if interpolate else (1,2)):
+                        with self.subTest(vsr=vsr,neural=neural,interpolate=interpolate,version=version):
+                            options=dict(self.setup,version=version,frame_count=2,
+                                target_width=192 if vsr else 128,target_height=144 if vsr else 96,
+                                enable_neural_rendering=neural,parameters={'nr_passes':2} if neural else {},
+                                enable_frame_interpolation=interpolate,interpolation_multiplier=2)
+                            with TestClient(app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                                socket.send_json(options); ready=socket.receive_json()
+                                self.assertEqual(ready['output_count'],3 if interpolate else 2)
+                                output_index=0
+                                for index in range(2):
+                                    payload=temporal.png((20+index*16,)*3+(180,))
+                                    socket.send_json(dict(type='frame',index=index,bytes=len(payload))); socket.send_bytes(payload)
+                                    for _ in range(1 if index==0 or not interpolate else 2):
+                                        header=socket.receive_json(); self.assertEqual(header['index'],output_index)
+                                        data=bytearray()
+                                        while len(data)<header['bytes']: data.extend(socket.receive_bytes())
+                                        with Image.open(io.BytesIO(data)) as image:
+                                            self.assertEqual(image.getpixel((0,0))[3],180)
+                                            self.assertEqual(image.size,(options['target_width'],options['target_height']))
+                                        output_index+=1
+                                    if version == 2: self.assertEqual(socket.receive_json(),dict(type='frame_done',index=index))
+                                socket.send_json(dict(type='end')); done=socket.receive_json()
+                                self.assertEqual(done['type'],'done')
+                                self.assertEqual(done['stats']['frames'],2)
+                                self.assertEqual(done['stats']['vsr_frames'],2 if vsr else 0)
+                                if neural: self.assertEqual(done['stats']['neural_evaluations'],4)
+                                if version == 2: self.assertEqual(done['stats']['output_frames'],3 if interpolate else 2)
+
+    def test_slow_sender_8x_saturates_bounded_queue_and_reports_real_peaks(self):
+        entered=threading.Event(); release=threading.Event(); encoder_ahead=threading.Event()
+        original_send=sequence.WebSocket.send_bytes
+        original_encode=sequence.encode_frame
+        counts={'sent':0,'encoded':0}
+        async def slow_send(socket,data):
+            counts['sent']+=1
+            if counts['sent']==1:
+                entered.set()
+                if not await asyncio.to_thread(release.wait,5): raise RuntimeError('test timeout')
+            return await original_send(socket,data)
+        def encode(*args):
+            counts['encoded']+=1
+            if counts['encoded']>=3: encoder_ahead.set()
+            return original_encode(*args)
+        app=Starlette(routes=[WebSocketRoute('/vts/enhance_sequence',sequence.enhancement_socket)])
+        with patch.object(sequence.WebSocket,'send_bytes',slow_send), \
+             patch.object(sequence,'encode_frame',side_effect=encode), patch.object(sequence.app_log,'info') as log:
+            try:
+                with TestClient(app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                    socket.send_json(dict(self.setup,frame_count=2,interpolation_multiplier=8)); socket.receive_json()
+                    data=temporal.png((20,20,20,180))
+                    socket.send_json(dict(type='frame',index=0,bytes=len(data))); socket.send_bytes(data)
+                    self.assertTrue(entered.wait(2))
+                    socket.send_json(dict(type='frame',index=1,bytes=len(data))); socket.send_bytes(data)
+                    self.assertTrue(encoder_ahead.wait(5))
+                    release.set()
+                    output_index=0
+                    for index in range(2):
+                        for _ in range(1 if index==0 else 8):
+                            header=socket.receive_json(); self.assertEqual(header['index'],output_index)
+                            payload=bytearray()
+                            while len(payload)<header['bytes']: payload.extend(socket.receive_bytes())
+                            output_index+=1
+                        self.assertEqual(socket.receive_json(),dict(type='frame_done',index=index))
+                    socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
+            finally: release.set()
+        lines=[call.args[1] for call in log.call_args_list]
+        peak=next(line for line in lines if 'queue_peak ' in line)
+        self.assertIn('remaining_items=0 remaining_bytes=0',peak)
+        encoded=next(line for line in lines if 'queue=encode ' in line)
+        self.assertIn('peak_items=1',encoded)
+        self.assertRegex(encoded,r'peak_logical_bytes=[1-9][0-9]*')
+        self.assertIn('put_wait_s=',encoded); self.assertIn('get_wait_s=',encoded)
+        reservation=next(line for line in lines if 'receive_peak ' in line)
+        self.assertIn('frames=2/2',reservation); self.assertIn('remaining=0',reservation)
+        self.assertTrue(all(len(line)<300 for line in lines))
 
     def test_combined_rgb_output_has_no_added_alpha_channel(self):
         stream=sequence.CombinedEnhancementSequence(dict(self.setup,channels=3,frame_count=2),JobController())
