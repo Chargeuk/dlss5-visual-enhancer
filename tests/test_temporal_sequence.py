@@ -168,14 +168,20 @@ class FakeSequence:
     def open(self): self.threads.append(threading.get_ident())
     def open_vsr(self): pass
     def open_without_vsr(self): self.open()
+    def open_neural(self): pass
+    def open_after_neural(self): self.open_without_vsr()
     def decode_prepare(self,data): return data
     def pack_prepared(self,data,index): return data
     def run_vsr(self,data,index): return data
     def unpack_vsr(self,data,index): return data
+    def run_neural(self,data,index): return data
+    def push_neural(self,data,index): return self.push_unpacked(data,index)
     def push_unpacked(self,data,index): return self.push_vsr(data,index)
     def push_vsr(self,data,index): return self.push_packed(data,index)
     def push_packed(self,data,index): return self.push(data,index)
     def close_without_vsr(self,**kwargs): self.close(**kwargs)
+    def close_after_neural(self,**kwargs): self.close_without_vsr(**kwargs)
+    def close_neural(self,**kwargs): pass
     def close_vsr(self,**kwargs): pass
     def push(self,data,index):
         self.threads.append(threading.get_ident()); self.entered.set()
@@ -466,6 +472,49 @@ class SocketTests(unittest.TestCase):
                     socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
             finally: UnpackSequence.release.set()
         self.assertTrue(UnpackSequence.instances[-1].closed.wait(3))
+
+    def test_neural_owner_affinity_overlap_and_worker_loss_code(self):
+        class NeuralSequence(FakeSequence):
+            release=threading.Event(); second_neural=threading.Event()
+            owner_threads=[]; process_threads=[]; fail_second=False
+            def open_neural(self): self.owner_threads.append(threading.get_ident())
+            def run_neural(self,data,index):
+                self.owner_threads.append(threading.get_ident())
+                if index == 1:
+                    self.second_neural.set()
+                    if self.fail_second: raise module.WorkerLost('worker lost')
+                return data
+            def push_neural(self,data,index):
+                self.process_threads.append(threading.get_ident())
+                if index == 0:
+                    self.entered.set()
+                    if not self.release.wait(5): raise RuntimeError('test timeout')
+                return self.push(data,index)
+            def close_neural(self,**kwargs): self.owner_threads.append(threading.get_ident())
+        for fail in (False,True):
+            with self.subTest(worker_loss=fail):
+                FakeSequence.instances=[]; NeuralSequence.release.clear(); NeuralSequence.second_neural.clear()
+                NeuralSequence.owner_threads=[]; NeuralSequence.process_threads=[]; NeuralSequence.fail_second=fail
+                with patch.object(module,'EnhancementSequence',NeuralSequence):
+                    try:
+                        with self.connect() as socket:
+                            socket.send_json(self.setup); socket.receive_json(); self.send_frame(socket,0)
+                            self.assertTrue(NeuralSequence.instances[-1].entered.wait(2))
+                            self.send_frame(socket,1)
+                            self.assertTrue(NeuralSequence.second_neural.wait(2))
+                            self.assertEqual(len(set(NeuralSequence.owner_threads)),1)
+                            self.assertNotEqual(NeuralSequence.owner_threads[0],NeuralSequence.process_threads[0])
+                            NeuralSequence.release.set()
+                            self.assertEqual(socket.receive_json()['index'],0); socket.receive_bytes()
+                            if fail:
+                                error=socket.receive_json()
+                                self.assertEqual((error['type'],error['code']),('error',module.RECOVERY_CODE))
+                            else:
+                                self.assertEqual(socket.receive_json()['index'],1); socket.receive_bytes()
+                                socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
+                    finally: NeuralSequence.release.set()
+                self.assertEqual(len(set(NeuralSequence.owner_threads)),1)
+                self.assertTrue(NeuralSequence.instances[-1].closed.wait(3))
 
     def test_one_output_per_input_same_worker_and_reusable_slot(self):
         for _ in range(2):
