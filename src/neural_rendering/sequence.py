@@ -262,7 +262,7 @@ def validate_setup(value):
         raise ValueError("VTS temporal enhancement protocol version 1, 2 or 3 is required.")
     allowed = {"version", "width", "height", "target_width", "target_height", "frame_count",
                "channels", "enable_neural_rendering", "vsr_quality", "parameters", "timeout_seconds", "queue_status",
-               "enable_frame_interpolation", "interpolation_multiplier", "gpu_stabilization", "frame_limit"}
+               "enable_frame_interpolation", "interpolation_multiplier", "gpu_stabilization", "gpu_interpolation_motion", "frame_limit"}
     if value["version"] == 3:
         allowed.add("direct_output")
         if "direct_output" not in value:
@@ -274,6 +274,8 @@ def validate_setup(value):
         raise ValueError("frame_limit must be a nonnegative integer.")
     if not isinstance(value.get("gpu_stabilization", False), bool):
         raise ValueError("gpu_stabilization must be a boolean.")
+    if not isinstance(value.get("gpu_interpolation_motion", False), bool):
+        raise ValueError("gpu_interpolation_motion must be a boolean.")
     enabled = value.get("enable_frame_interpolation", False)
     if not isinstance(enabled, bool):
         raise ValueError("enable_frame_interpolation must be a boolean.")
@@ -639,11 +641,13 @@ class CombinedEnhancementSequence(EnhancementSequence):
         self.interpolation = None
         self.previous = None
         self.output_frames = 0
+        self.final_motion_info = None
 
     def open_after_neural(self):
         if self.setup.get("enable_frame_interpolation", False) and self.setup["frame_count"] > 1:
             self.interpolation = InterpolationStream(dict(width=self.target[0], height=self.target[1],
-                frame_count=self.setup["frame_count"], multiplier=self.setup.get("interpolation_multiplier", 2)),
+                frame_count=self.setup["frame_count"], multiplier=self.setup.get("interpolation_multiplier", 2),
+                gpu_interpolation_motion=self.setup.get("gpu_interpolation_motion", False)),
                 self.controller)
             self.interpolation.open()
             self.interpolation.timings = self.timings
@@ -675,6 +679,8 @@ class CombinedEnhancementSequence(EnhancementSequence):
     def _interpolate_frames(self, rgba, index, cut, *, prepared=None):
         frames = []
         if self.interpolation is not None:
+            # This legacy total covers evaluation/assembly; first-stage preparation
+            # is measured separately and may overlap this lane.
             with self.timings.measure("interpolation"):
                 if prepared is None:
                     generated, interpolation_cut = self.interpolation.push_rgba(rgba, index, force_reset=cut)
@@ -690,9 +696,17 @@ class CombinedEnhancementSequence(EnhancementSequence):
         self.output_frames += len(frames)
         return frames, cut
 
+    def interpolation_motion_info(self):
+        if self.final_motion_info is not None:
+            return self.final_motion_info
+        if self.interpolation is None:
+            return {"interpolation_motion_backend": "disabled"}
+        return self.interpolation.motion_info()
+
     def close_after_neural(self, *, abort=False):
         try:
             if self.interpolation is not None:
+                self.final_motion_info = self.interpolation.motion_info()
                 self.interpolation.close()
         finally:
             self.interpolation = self.previous = None
@@ -731,10 +745,16 @@ async def enhancement_socket(websocket: WebSocket):
                    f"expected={setup['frame_count']}/{output_count} vsr={reduced != (setup['target_width'], setup['target_height'])} "
                    f"vsr_quality={setup.get('vsr_quality', 4)} nr={setup.get('enable_neural_rendering', True)} "
                    f"nr_passes={setup.get('parameters', {}).get('nr_passes', 1)} interp={multiplier}")
-        queues = [_MeasuredQueue(name, queue_totals) for name in
-                  ("receive", "decode", "pack", "vsr", "unpack", "flow", "neural", "interpolation_prepare", "interpolation", "encode")]
-        (incoming, prepared, packed_queue, vsr_queue, unpacked_queue, flow_queue, neural_queue,
-         interpolation_prepared_queue, interpolation_queue, encoded_queue) = queues
+        use_interpolation = combined and setup.get("enable_frame_interpolation", False) and setup["frame_count"] > 1
+        names = ["receive", "decode", "pack", "vsr", "unpack", "flow", "neural"]
+        if use_interpolation:
+            names.append("interpolation_prepare")
+        names.extend(("interpolation", "encode"))
+        queues = [_MeasuredQueue(name, queue_totals) for name in names]
+        incoming, prepared, packed_queue, vsr_queue, unpacked_queue, flow_queue, neural_queue = queues[:7]
+        if use_interpolation:
+            interpolation_prepared_queue = queues[7]
+        interpolation_queue, encoded_queue = queues[-2:]
         opened = asyncio.Event()
         max_png_bytes = setup["width"] * setup["height"] * 8 + 1024 * 1024
         budget = _FrameBudget(setup, multiplier)
@@ -909,9 +929,13 @@ async def enhancement_socket(websocket: WebSocket):
                     lease.release()
 
         def wire_stabilization(first=True):
+            info = {}
             if first and setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info"):
-                return stream.stabilization_info()
-            return {}
+                info.update(stream.stabilization_info())
+            if first and setup.get("gpu_interpolation_motion", False):
+                info.update(stream.interpolation_motion_info() if hasattr(stream, "interpolation_motion_info")
+                            else {"interpolation_motion_backend": "disabled"})
+            return info
 
         async def send_frames():
             """Send completed frames in order and release each origin after its last frame."""
@@ -978,7 +1002,7 @@ async def enhancement_socket(websocket: WebSocket):
             if setup.get("enable_neural_rendering", True):
                 neural_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-neural")
                 flow_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-flow")
-            if combined and setup.get("enable_frame_interpolation", False) and setup["frame_count"] > 1:
+            if use_interpolation:
                 interpolation_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-interpolation")
                 interpolation_prepare_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-interpolation-guide")
             stream = CombinedEnhancementSequence(setup, controller) if combined else EnhancementSequence(setup, controller)
@@ -996,10 +1020,16 @@ async def enhancement_socket(websocket: WebSocket):
                 getattr(stream, "prepare_flow", lambda value, index: value), flow_executor, wait_open=True))
             neural_worker = asyncio.create_task(stage_frames(flow_queue, flow_worker, neural_queue,
                 stream.run_neural, neural_executor))
-            interpolation_preparer = asyncio.create_task(stage_frames(neural_queue, neural_worker, interpolation_prepared_queue,
-                getattr(stream, "prepare_interpolation", lambda value, index: value), interpolation_prepare_executor, wait_open=True))
-            interpolator = asyncio.create_task(stage_frames(interpolation_prepared_queue, interpolation_preparer, interpolation_queue,
-                getattr(stream, "run_prepared_interpolation", stream.run_interpolation), interpolation_executor))
+            if use_interpolation:
+                interpolation_preparer = asyncio.create_task(stage_frames(neural_queue, neural_worker, interpolation_prepared_queue,
+                    stream.prepare_interpolation, interpolation_prepare_executor, wait_open=True))
+                interpolation_source, interpolation_producer = interpolation_prepared_queue, interpolation_preparer
+                interpolation_function = stream.run_prepared_interpolation
+            else:
+                interpolation_source, interpolation_producer = neural_queue, neural_worker
+                interpolation_function = stream.run_interpolation
+            interpolator = asyncio.create_task(stage_frames(interpolation_source, interpolation_producer, interpolation_queue,
+                interpolation_function, interpolation_executor))
             encoder = asyncio.create_task(encode_frames())
             try:
                 with timing.measure("open"):

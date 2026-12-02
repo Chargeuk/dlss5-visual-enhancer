@@ -57,9 +57,10 @@ class DLSSGStage:
         generated_count: int,
         *,
         detect_source_cuts: bool,
+        gpu_motion: bool = False,
     ) -> None:
         self.session = session
-        self.guides = DLSSGGuideGenerator(width, height)
+        self.guides = DLSSGGuideGenerator(width, height, gpu_motion=gpu_motion)
         self.generated_count = generated_count
         self.previous: TimedFrame | None = None
         self.detect_source_cuts = detect_source_cuts
@@ -308,7 +309,7 @@ def interpolate_video(
             )
             output_count = output_frame_count(duration, options.target_rate)
             timings["probe_seconds"] = time.perf_counter() - probe_started
-            _report_progress(0.01, f"{plan.path}: {source_rate} → {options.target_rate} FPS")
+            _report_progress(0.01, f"{plan.path}: {source_rate} â†’ {options.target_rate} FPS")
 
             destination = prepare_output_dir(output_dir, default=OUTPUTS)
             JOBS.mkdir(exist_ok=True)

@@ -131,6 +131,51 @@ class CombinedTests(unittest.TestCase):
                 finally:
                     release.set()
 
+    def test_motion_option_validation_and_fallback_metadata(self):
+        with self.assertRaises(ValueError):
+            sequence.validate_setup(dict(self.setup, gpu_interpolation_motion="yes"))
+        from src.frame_interpolation import guides
+        with patch.object(guides.cv2.ocl, 'haveOpenCL', return_value=False):
+            subject = sequence.CombinedEnhancementSequence(dict(self.setup, gpu_interpolation_motion=True), JobController())
+            subject.open()
+            try:
+                info = subject.interpolation_motion_info()
+                self.assertEqual(info['interpolation_motion_backend'], 'opencv_cpu')
+                self.assertIn('unavailable', info['interpolation_motion_fallback_reason'])
+            finally:
+                subject.close()
+            self.assertEqual(subject.interpolation_motion_info(), info)
+
+    def test_opencl_motion_uses_empty_output_and_falls_back_on_error(self):
+        from src.frame_interpolation import guides
+        empty = object()
+        resized = SimpleNamespace(get=lambda: np.zeros((64, 64, 2), dtype=np.float32))
+        device = SimpleNamespace(type=lambda: 4, name=lambda: 'Test GPU')
+        ocl = SimpleNamespace(haveOpenCL=lambda: True, setUseOpenCL=lambda enabled: None,
+                              useOpenCL=lambda: True, DEVICE_TYPE_GPU=4,
+                              Device=SimpleNamespace(getDefault=lambda: device))
+        flow = SimpleNamespace(setUseSpatialPropagation=lambda value: None, setFinestScale=lambda value: None,
+                               getPatchSize=lambda: 8, getUseSpatialPropagation=lambda: True)
+        calls = []
+        def calculate(current, previous, output):
+            calls.append(output)
+            if output is empty:
+                return object()
+            return np.zeros((64, 64, 2), dtype=np.float32)
+        flow.calc = calculate
+        with patch.object(guides.cv2, 'ocl', ocl), patch.object(guides.cv2, 'UMat', return_value=empty), \
+             patch.object(guides.cv2, 'DISOpticalFlow_create', return_value=flow), \
+             patch.object(guides.cv2, 'resize', return_value=resized):
+            guide = guides.DLSSGGuideGenerator(64, 64, gpu_motion=True)
+            guide.previous = np.zeros((64, 64), dtype=np.uint8)
+            self.assertEqual(guide.motion_backend, 'opencv_opencl')
+            guide._calculate(guide.previous)
+            self.assertIs(calls[-1], empty)
+            flow.calc = lambda current, previous, output: (_ for _ in ()).throw(RuntimeError('OpenCL failed')) if output is empty else np.zeros((64, 64, 2), dtype=np.float32)
+            guide._calculate(guide.previous)
+            self.assertEqual(guide.motion_backend, 'opencv_cpu')
+            self.assertIn('OpenCL failed', guide.motion_fallback_reason)
+
     def test_scene_cut_repeats_enhanced_endpoints_and_keeps_alpha(self):
         stream=sequence.CombinedEnhancementSequence(dict(self.setup,frame_count=2,interpolation_multiplier=3),JobController())
         stream.open()
@@ -192,6 +237,33 @@ class CombinedTests(unittest.TestCase):
             self.assertEqual(done['stats']['output_frames'],9)
             self.assertTrue(temporal.Neural.instances[-1].closed)
             self.assertTrue(all(s.closed for s in NativeInterpolation.instances))
+
+    def test_opted_in_socket_reports_cpu_fallback_on_ready_and_done(self):
+        from src.frame_interpolation import guides
+        app = Starlette(routes=[WebSocketRoute('/vts/enhance_sequence', sequence.enhancement_socket)])
+        payload = temporal.png((20, 20, 20, 180))
+        with patch.object(guides.cv2.ocl, 'haveOpenCL', return_value=False):
+            with TestClient(app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+                socket.send_json(dict(self.setup, frame_count=2, gpu_interpolation_motion=True))
+                ready = socket.receive_json()
+                self.assertEqual(ready['interpolation_motion_backend'], 'opencv_cpu')
+                self.assertIn('unavailable', ready['interpolation_motion_fallback_reason'])
+                for index in range(2):
+                    socket.send_json(dict(type='frame', index=index, bytes=len(payload)))
+                    socket.send_bytes(payload)
+                    for _ in range(1 if index == 0 else 2):
+                        header = socket.receive_json()
+                        if index == 0:
+                            self.assertEqual(header['interpolation_motion_backend'], 'opencv_cpu')
+                        received = bytearray()
+                        while len(received) < header['bytes']:
+                            received.extend(socket.receive_bytes())
+                    acknowledgment = socket.receive_json()
+                    self.assertEqual(acknowledgment['type'], 'frame_done')
+                socket.send_json(dict(type='end'))
+                done = socket.receive_json()
+                self.assertEqual(done['interpolation_motion_backend'], 'opencv_cpu')
+                self.assertEqual(done['interpolation_motion_fallback_reason'], ready['interpolation_motion_fallback_reason'])
 
     def test_v2_diagnostics_count_generated_frames_and_encode(self):
         app=Starlette(routes=[WebSocketRoute('/vts/enhance_sequence',sequence.enhancement_socket)])

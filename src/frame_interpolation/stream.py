@@ -48,6 +48,7 @@ class InterpolationStream:
         self.width, self.height = setup["width"], setup["height"]
         self.count, self.multiplier = setup["frame_count"], setup["multiplier"]
         self.controller = controller
+        self.gpu_motion = setup.get("gpu_interpolation_motion", False)
         self.grid = 8 if self.multiplier == 3 else self.multiplier
         self.positions = [Fraction(i, self.grid) for i in ((3, 5) if self.multiplier == 3 else range(1, self.grid))]
         self.sessions = []
@@ -69,10 +70,18 @@ class InterpolationStream:
                 session = DirectDLSSGSession(self.width, self.height, expected, 1, self.controller)
                 self.sessions.append(session)
                 self.stages.append(DLSSGStage(session, self.width, self.height, 1,
-                                             detect_source_cuts=index == 0))
+                                             detect_source_cuts=index == 0, gpu_motion=self.gpu_motion))
         except BaseException:
             self.close()
             raise
+
+    def motion_info(self):
+        reasons = [stage.guides.motion_fallback_reason for stage in self.stages
+                   if stage.guides.motion_fallback_reason]
+        info = {"interpolation_motion_backend": "opencv_cpu" if reasons else "opencv_opencl"}
+        if reasons:
+            info["interpolation_motion_fallback_reason"] = reasons[0]
+        return info
 
     def push(self, encoded, index):
         with Image.open(io.BytesIO(encoded)) as source:
