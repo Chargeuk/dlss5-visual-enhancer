@@ -322,6 +322,7 @@ class DLSSFrameSession:
             "output_conversion_seconds": 0.0,
             "optical_flow_seconds": 0.0,
             "stabilization_seconds": 0.0,
+            **{f"host_{name}_seconds": 0.0 for name in ("grayscale", "flow", "warp", "confidence", "neighborhood", "blend")},
         }
         self.gpu_mode = bool(native_settings.get("gpu_mode", True))
         self.cuda_video = bool(cuda_video)
@@ -573,9 +574,12 @@ class DLSSFrameSession:
             np.clip(current_source * 255.0, 0.0, 255.0).astype(np.uint8),
             cv2.COLOR_RGB2GRAY,
         )
+        self.process_timings["host_grayscale_seconds"] += time.perf_counter() - flow_started
+        host_flow_started = time.perf_counter()
         assert self._host_flow is not None
         # DIS directly estimates the requested current -> previous field.
         flow = self._host_flow.calc(current_gray, previous_gray, None)
+        self.process_timings["host_flow_seconds"] += time.perf_counter() - host_flow_started
         self.process_timings["optical_flow_seconds"] += time.perf_counter() - flow_started
 
         stabilization_started = time.perf_counter()
@@ -602,6 +606,8 @@ class DLSSFrameSession:
             borderMode=cv2.BORDER_CONSTANT,
         )
 
+        self.process_timings["host_warp_seconds"] += time.perf_counter() - stabilization_started
+        confidence_started = time.perf_counter()
         luma_weights = np.array((0.2126, 0.7152, 0.0722), dtype=np.float32)
         luma_disagreement = np.abs(
             np.sum((current_source - warped_source) * luma_weights, axis=2)
@@ -609,6 +615,8 @@ class DLSSFrameSession:
         confidence = np.clip((0.10 - luma_disagreement) / 0.08, 0.0, 1.0)
         confidence *= valid
 
+        self.process_timings["host_confidence_seconds"] += time.perf_counter() - confidence_started
+        neighborhood_started = time.perf_counter()
         # Clamp reprojected history to the current residual's 3x3 envelope.
         kernel = np.ones((3, 3), dtype=np.uint8)
         neighborhood_low = cv2.erode(current_residual, kernel)
@@ -619,6 +627,8 @@ class DLSSFrameSession:
             neighborhood_high,
             out=warped_residual,
         )
+        self.process_timings["host_neighborhood_seconds"] += time.perf_counter() - neighborhood_started
+        blend_started = time.perf_counter()
         weight = (self._shimmer_suppression * confidence)[..., None]
         stabilized_residual = current_residual * (1.0 - weight) + warped_residual * weight
         np.add(current_source, stabilized_residual, out=self._output_float)
@@ -627,6 +637,7 @@ class DLSSFrameSession:
         self._host_previous_source = current_source.copy()
         self._host_previous_residual = stabilized_residual.copy()
         self._host_stabilized_frames += 1
+        self.process_timings["host_blend_seconds"] += time.perf_counter() - blend_started
         self.process_timings["stabilization_seconds"] += (
             time.perf_counter() - stabilization_started
         )

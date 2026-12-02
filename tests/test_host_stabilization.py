@@ -1,0 +1,36 @@
+import unittest
+
+import cv2
+import numpy as np
+
+from src.core.runtime import NativeDLSSFrameSession
+
+
+class HostStabilizationTimingsTests(unittest.TestCase):
+    def test_breakdown_preserves_existing_aggregate_counters(self):
+        session = NativeDLSSFrameSession.__new__(NativeDLSSFrameSession)
+        session._host_stabilizer_enabled = True
+        session._input_float = np.full((64, 64, 3), 0.5, dtype=np.float32)
+        session._output_float = session._input_float.copy()
+        session._host_previous_source = None
+        session._host_previous_residual = None
+        session._host_stabilized_frames = 0
+        session._shimmer_suppression = 0.7
+        session._host_flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        session._host_grid_y, session._host_grid_x = np.mgrid[0:64, 0:64].astype(np.float32)
+        keys = ("grayscale", "flow", "warp", "confidence", "neighborhood", "blend")
+        session.process_timings = {f"host_{key}_seconds": 0.0 for key in keys}
+        session.process_timings.update(optical_flow_seconds=0.0, stabilization_seconds=0.0)
+        session._stabilize_host_composition(reset=True)
+        session._stabilize_host_composition(reset=False)
+        self.assertEqual(session._host_stabilized_frames, 1)
+        for key in keys:
+            self.assertGreaterEqual(session.process_timings[f"host_{key}_seconds"], 0.0)
+        self.assertGreaterEqual(session.process_timings["optical_flow_seconds"],
+                                session.process_timings["host_flow_seconds"])
+        self.assertGreaterEqual(session.process_timings["stabilization_seconds"],
+                                session.process_timings["host_blend_seconds"])
+
+
+if __name__ == "__main__":
+    unittest.main()

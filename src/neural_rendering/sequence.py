@@ -82,7 +82,8 @@ class _SequenceTimings:
                 return
             for key in ("evaluation_wait_seconds", "input_transfer_seconds", "output_transfer_seconds",
                         "input_conversion_seconds", "output_conversion_seconds", "optical_flow_seconds",
-                        "stabilization_seconds"):
+                        "stabilization_seconds", *(f"host_{name}_seconds" for name in
+                        ("grayscale", "flow", "warp", "confidence", "neighborhood", "blend"))):
                 value = timings.get(key)
                 if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
                     self.worker_timings[key] = float(value)
@@ -110,7 +111,9 @@ class _SequenceTimings:
             aliases = (("evaluation_wait_seconds", "eval_wait"), ("input_transfer_seconds", "in_transfer"),
                        ("output_transfer_seconds", "out_transfer"), ("input_conversion_seconds", "in_convert"),
                        ("output_conversion_seconds", "out_convert"), ("optical_flow_seconds", "flow"),
-                       ("stabilization_seconds", "stabilize"))
+                       ("stabilization_seconds", "stabilize"),
+                       *((f"host_{name}_seconds", f"host_{name}") for name in
+                         ("grayscale", "flow", "warp", "confidence", "neighborhood", "blend")))
             fields = [f"{label}={self.worker_timings[key]:.3f}" for key, label in aliases if key in self.worker_timings]
             self.log("neural_reported_s " + " ".join(fields))
 
