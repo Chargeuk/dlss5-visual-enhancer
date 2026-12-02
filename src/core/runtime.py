@@ -367,6 +367,7 @@ class DLSSFrameSession:
             self._host_grid_x = None
             self._host_grid_y = None
         self._host_previous_source: np.ndarray | None = None
+        self._host_previous_gray: np.ndarray | None = None
         self._host_previous_residual: np.ndarray | None = None
         self._host_stabilized_frames = 0
         # Host-output paths stabilize the final composed residual.  Suppress
@@ -566,20 +567,25 @@ class DLSSFrameSession:
         assert self._input_float is not None and self._output_float is not None
         current_source = self._input_float
         current_residual = self._output_float - current_source
-        if reset or self._host_previous_source is None or self._host_previous_residual is None:
-            self._host_previous_source = current_source.copy()
-            self._host_previous_residual = current_residual.copy()
-            return
-
         flow_started = time.perf_counter()
-        previous_gray = cv2.cvtColor(
-            np.clip(self._host_previous_source * 255.0, 0.0, 255.0).astype(np.uint8),
-            cv2.COLOR_RGB2GRAY,
-        )
+        # Use the original float-to-byte conversion so cached luma stays bit-exact.
         current_gray = cv2.cvtColor(
             np.clip(current_source * 255.0, 0.0, 255.0).astype(np.uint8),
             cv2.COLOR_RGB2GRAY,
         )
+        previous_gray = self._host_previous_gray
+        if reset or self._host_previous_source is None or self._host_previous_residual is None:
+            self._host_previous_source = current_source.copy()
+            self._host_previous_residual = current_residual.copy()
+            self._host_previous_gray = current_gray
+            self.process_timings["host_grayscale_seconds"] += time.perf_counter() - flow_started
+            return
+        if previous_gray is None:
+            previous_gray = cv2.cvtColor(
+                np.clip(self._host_previous_source * 255.0, 0.0, 255.0).astype(np.uint8),
+                cv2.COLOR_RGB2GRAY,
+            )
+        self._host_previous_gray = current_gray
         self.process_timings["host_grayscale_seconds"] += time.perf_counter() - flow_started
         host_flow_started = time.perf_counter()
         assert self._host_flow is not None
