@@ -61,6 +61,8 @@ def main():
                 shape = (session.output_height,session.output_width,4)
                 rgba = np.ndarray(shape,np.uint8,buffer=memory.buf)
                 result = np.ndarray(shape,np.uint8,buffer=memory.buf,offset=rgba.nbytes)
+                motion = (np.ndarray((*shape[:2],2),np.float32,buffer=memory.buf,offset=rgba.nbytes*2)
+                          if request['kwargs'].get('external_host_flow', False) else None)
                 response = snapshot()
             else:
                 if token != request['token'] or session is None:
@@ -68,7 +70,8 @@ def main():
                 if op == 'process':
                     session.native_settings.update(request['settings'])
                     session.process(index=request['index'],rgba=rgba,reset=request['reset'],
-                                    pts=request['pts'],output_buffer=result)
+                                    pts=request['pts'],output_buffer=result,
+                                    motion=motion if request.get('has_motion') else None)
                     response = snapshot()
                 elif op == 'mask':
                     session.update_composition_mask(request['selection'],request['feather'])
@@ -77,7 +80,7 @@ def main():
                     session.abort() if request['abort'] else session.close()
                     response = snapshot()
                     session = token = None
-                    rgba = result = None
+                    rgba = result = motion = None
                     memory.close(); memory = None
                 else: raise ValueError('Unknown worker operation')
             send(output,response)

@@ -186,9 +186,14 @@ class RemoteFrameSession:
         self._status = {}
         self._logs = []
         self._prior_frames = self._prior_evaluations = self._prior_resets = 0
-        self.memory = SharedMemory(create=True, size=self.output_width*self.output_height*8)
+        self._external_host_flow = bool(kwargs.get('external_host_flow', False))
+        pixels = self.output_width*self.output_height
+        self.memory = SharedMemory(create=True, size=pixels*(16 if self._external_host_flow else 8))
         self.input = np.ndarray((self.output_height,self.output_width,4), np.uint8, buffer=self.memory.buf)
         self.output = np.ndarray(self.input.shape, np.uint8, buffer=self.memory.buf, offset=self.input.nbytes)
+        self.motion = (np.ndarray((self.output_height,self.output_width,2), np.float32,
+                                  buffer=self.memory.buf, offset=pixels*8)
+                       if self._external_host_flow else None)
         try:
             try: self._open()
             except WorkerLost:
@@ -234,7 +239,11 @@ class RemoteFrameSession:
         if output_buffer is not None and (output_buffer.shape != rgba.shape or output_buffer.dtype != np.uint8):
             raise ValueError('Invalid neural output buffer.')
         np.copyto(self.input, rgba)
-        command = dict(op='process',token=self.token,index=index,reset=reset,pts=pts,
+        if motion is not None:
+            if self.motion is None or motion.dtype != np.float32 or motion.shape != self.motion.shape:
+                raise ValueError('Invalid shared host stabilization flow.')
+            np.copyto(self.motion, motion)
+        command = dict(has_motion=motion is not None, op='process',token=self.token,index=index,reset=reset,pts=pts,
                        settings=self.native_settings)
         try:
             if WORKER.generation != self.generation or WORKER.process is None or WORKER.process.poll() is not None:
@@ -266,7 +275,7 @@ class RemoteFrameSession:
         self.kwargs['native_settings']['mask_feather'] = feather
 
     def _release_memory(self):
-        self.input = self.output = None
+        self.input = self.output = self.motion = None
         self.memory.close()
         self.memory.unlink()
 

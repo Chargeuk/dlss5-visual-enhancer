@@ -10,6 +10,7 @@ class HostStabilizationTimingsTests(unittest.TestCase):
     def make_session(self):
         session = NativeDLSSFrameSession.__new__(NativeDLSSFrameSession)
         session._host_stabilizer_enabled = True
+        session._external_host_flow = False
         session._input_float = np.full((64, 64, 3), 0.5, dtype=np.float32)
         session._output_float = session._input_float.copy()
         session._host_previous_source = None
@@ -52,6 +53,36 @@ class HostStabilizationTimingsTests(unittest.TestCase):
             baseline._stabilize_host_composition(reset=reset)
             np.testing.assert_array_equal(cached._output_float, baseline._output_float)
             np.testing.assert_array_equal(cached._host_previous_gray, baseline._host_previous_gray)
+
+
+    def test_external_flow_and_reused_scratch_match_baseline(self):
+        from types import SimpleNamespace
+        from src.core.jobs import JobController
+        from src.neural_rendering.sequence import EnhancementSequence
+        setup = dict(width=64, height=64, target_width=64, target_height=64)
+        stage = EnhancementSequence(setup, JobController())
+        stage.neural = object()
+        stage.stabilization_backend = "host_final_composed_residual"
+        cached, staged = self.make_session(), self.make_session()
+        staged._external_host_flow = True
+        rng = np.random.default_rng(29)
+        scratch_ids = None
+        for index, reset in enumerate((True, False, False, True, False)):
+            rgba = rng.integers(0, 256, (64, 64, 4), dtype=np.uint8)
+            _, _, motion = stage.prepare_flow((rgba, SimpleNamespace(reset=reset)), index)
+            ids = (id(stage._flow_float), id(stage._flow_rgb), id(stage._flow_gray_a), id(stage._flow_gray_b))
+            if scratch_ids is not None:
+                self.assertEqual(ids, scratch_ids)
+            scratch_ids = ids
+            source = np.empty((64, 64, 3), np.float32)
+            np.multiply(rgba[..., :3], 1.0 / 255.0, out=source, casting="unsafe")
+            rendered = np.clip(source + .02, 0, 1)
+            for session in (cached, staged):
+                session._input_float[:] = source
+                session._output_float[:] = rendered
+            cached._stabilize_host_composition(reset=reset)
+            staged._stabilize_host_composition(reset=reset, motion=motion)
+            np.testing.assert_array_equal(cached._output_float, staged._output_float)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from collections import deque
 from contextlib import ExitStack, contextmanager, suppress
 
 import anyio
+import cv2
 import numpy as np
 from PIL import Image
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -96,7 +97,7 @@ class _SequenceTimings:
                  f"{self.first_output if self.first_output is not None else 'none'}")
         # The stage totals are cumulative wall times; stages can overlap with socket receiving.
         groups = (("queue", "open", "input_wait", "cleanup"),
-                  ("png_decode", "input_prepare", "guides"),
+                  ("png_decode", "input_prepare", "guides", "host_grayscale", "host_flow"),
                   ("vsr_convert", "vsr_native", "neural_worker"),
                   ("interpolation", "png_encode", "output_send"))
         if 'direct_encode' in self.stages or 'direct_write' in self.stages:
@@ -138,11 +139,11 @@ class _FrameBudget:
         # Includes encoded input copies, PNG/PIL/NumPy conversion buffers,
         # VSR conversion temporaries, generated RGBA frames and an output PNG.
         # The generous coefficients also cover temporary arrays during a cascade.
-        self.per_frame_bytes = (3 * max_png + 128 * input_pixels
+        self.per_frame_bytes = (3 * max_png + 128 * input_pixels + 24 * output_pixels
                                 + (256 + 64 * grid) * output_pixels + 2 * 1024 * 1024)
         # Persistent source/guide state and each interpolation stage's history
         # remain charged independently of a particular input's lifetime.
-        self.history_bytes = 32 * input_pixels + (64 + 64 * levels) * output_pixels
+        self.history_bytes = 32 * input_pixels + (81 + 64 * levels) * output_pixels
         self.limit_bytes = self.history_bytes + self.FRAME_LIMIT * self.per_frame_bytes
         self.frames = self.peak_frames = 0
         self.peak_bytes = self.history_bytes
@@ -320,6 +321,11 @@ class EnhancementSequence:
         self.stabilization_backend = "disabled"
         self.stabilization_fallback_reason = None
         self._neural_kwargs = None
+        self._flow_previous_gray = None
+        self._flow_engine = None
+        self._flow_next_index = 0
+        self._flow_float = self._flow_rgb = self._flow_gray_a = self._flow_gray_b = None
+        self._first_neural_done = threading.Event()
         self.timings = _SequenceTimings()
 
     def open(self):
@@ -354,7 +360,7 @@ class EnhancementSequence:
                 frame_count=self.setup["frame_count"], warmup_frames=0, factor=factor, mode=mode,
                 native_settings=resolve_native_settings(options), gpu=gpu,
                 runtime_bundle=prepared.runtime_bundle, controller=self.controller,
-                recover_reset_frames=False)
+                recover_reset_frames=False, external_host_flow=True)
             enabled = float(self._neural_kwargs["native_settings"].get("shimmer_suppression", 0.0)) > 0
             requested = enabled and self.setup.get("gpu_stabilization", False)
             self.stabilization_backend = ("native_gpu_residual" if requested else
@@ -471,8 +477,45 @@ class EnhancementSequence:
     def push_pixels_vsr(self, value, index):
         return self.push_pixels_unpacked(self.unpack_vsr(value, index), index)
 
+    def prepare_flow(self, value, index):
+        """Calculate ordered source motion on a bounded CPU owner before neural evaluation."""
+        rgba, guide = value
+        if index != self._flow_next_index:
+            raise ValueError("Host flow frames must have consecutive indices.")
+        self._flow_next_index += 1
+        if self.neural is None or self.stabilization_backend == "disabled":
+            return rgba, guide, None
+        if index and self.setup.get("gpu_stabilization", False):
+            while not self._first_neural_done.wait(.1):
+                if self.controller.cancel.is_set():
+                    raise Cancelled("Sequence stopped.")
+        if index and self.stabilization_backend == "native_gpu_residual":
+            self._flow_previous_gray = None
+            return rgba, guide, None
+        with self.timings.measure("host_grayscale"):
+            if self._flow_float is None:
+                self._flow_float = np.empty((*rgba.shape[:2], 3), np.float32)
+                self._flow_rgb = np.empty((*rgba.shape[:2], 3), np.uint8)
+                self._flow_gray_a = np.empty(rgba.shape[:2], np.uint8)
+                self._flow_gray_b = np.empty_like(self._flow_gray_a)
+            # Reuse scratch but preserve the original float32 conversion and truncation.
+            np.multiply(rgba[..., :3], 1.0 / 255.0, out=self._flow_float, casting="unsafe")
+            np.multiply(self._flow_float, 255.0, out=self._flow_float)
+            np.clip(self._flow_float, 0.0, 255.0, out=self._flow_float)
+            np.copyto(self._flow_rgb, self._flow_float, casting="unsafe")
+            gray = self._flow_gray_b if self._flow_previous_gray is self._flow_gray_a else self._flow_gray_a
+            cv2.cvtColor(self._flow_rgb, cv2.COLOR_RGB2GRAY, dst=gray)
+        previous, self._flow_previous_gray = self._flow_previous_gray, gray
+        flow = None
+        if not guide.reset and previous is not None:
+            if self._flow_engine is None:
+                self._flow_engine = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+            with self.timings.measure("host_flow"):
+                flow = self._flow_engine.calc(gray, previous, None)
+        return rgba, guide, flow
+
     def push_pixels_unpacked(self, value, index):
-        return self.run_neural(value, index)
+        return self.run_neural(self.prepare_flow(value, index), index)
 
     def run_interpolation(self, value, index):
         return value
@@ -487,11 +530,11 @@ class EnhancementSequence:
             raise Cancelled("Sequence stopped.")
         if index != self.next_index:
             raise ValueError("Input frames must arrive once, in sequence.")
-        rgba, guide = value
+        rgba, guide, motion = value if len(value) == 3 else (*value, None)
         if self.neural is not None:
             with self.timings.measure("neural_worker"):
                 try:
-                    result, _ = self.neural.process(index=index, rgba=rgba, reset=guide.reset, pts=index)
+                    result, _ = self.neural.process(index=index, rgba=rgba, reset=guide.reset, pts=index, motion=motion)
                     if index == 0:
                         verify_feature_18(self.neural.bridge_logs, self.neural.structured_status())
                 except Exception as exc:
@@ -500,9 +543,11 @@ class EnhancementSequence:
                     if index:
                         raise RuntimeError("GPU stabilization failed after output began; restart the sequence from frame zero.") from exc
                     self._fallback_stabilization(exc)
-                    result, _ = self.neural.process(index=index, rgba=rgba, reset=guide.reset, pts=index)
+                    result, _ = self.neural.process(index=index, rgba=rgba, reset=guide.reset, pts=index, motion=motion)
                     verify_feature_18(self.neural.bridge_logs, self.neural.structured_status())
                 rgba = result
+                if index == 0:
+                    self._first_neural_done.set()
         cut = bool(index and guide is not None and guide.reset)
         self.scene_cuts += int(cut)
         self.next_index += 1
@@ -529,11 +574,21 @@ class EnhancementSequence:
                         "neural_evaluations": self.neural.diagnostics.feature_evaluations,
                         "temporal": self.neural.structured_status().get("temporal_stabilization", {}),
                     })
+                    if self.stabilization_backend == "host_final_composed_residual":
+                        # The existing aggregate now includes the flow stage on its CPU owner.
+                        staged = sum(self.timings.stages.get(name, (0, 0.0, 0.0))[1]
+                                     for name in ("host_grayscale", "host_flow"))
+                        temporal = self.stats["temporal"]
+                        base = self.timings.worker_timings.get("optical_flow_seconds", temporal.get("optical_flow_seconds", 0.0))
+                        temporal["optical_flow_seconds"] = float(base) + staged
                 if abort:
                     self.neural.abort()
                 else:
                     self.neural.close()
         finally:
+            self._first_neural_done.set()
+            self._flow_previous_gray = self._flow_engine = None
+            self._flow_float = self._flow_rgb = self._flow_gray_a = self._flow_gray_b = None
             self.neural = self.guides = None
             self.stats.update(frames=self.next_index, scene_cuts=self.scene_cuts)
 
@@ -611,8 +666,8 @@ class CombinedEnhancementSequence(EnhancementSequence):
 async def enhancement_socket(websocket: WebSocket):
     await websocket.accept()
     controller = JobController()
-    receiver = decoder = packer = vsr_worker = unpacker = neural_worker = interpolator = encoder = sender = processing = stream = executor = cpu_executor = pack_executor = vsr_executor = unpack_executor = neural_executor = interpolation_executor = encode_executor = None
-    budget = incoming = prepared = packed_queue = vsr_queue = unpacked_queue = neural_queue = interpolation_queue = encoded_queue = None
+    receiver = decoder = packer = vsr_worker = unpacker = neural_worker = flow_worker = interpolator = encoder = sender = processing = stream = executor = cpu_executor = pack_executor = vsr_executor = unpack_executor = flow_executor = neural_executor = interpolation_executor = encode_executor = None
+    budget = incoming = prepared = packed_queue = vsr_queue = unpacked_queue = flow_queue = neural_queue = interpolation_queue = encoded_queue = None
     queues = []
     queue_totals = _QueueTotals()
     failures = []
@@ -641,8 +696,8 @@ async def enhancement_socket(websocket: WebSocket):
                    f"vsr_quality={setup.get('vsr_quality', 4)} nr={setup.get('enable_neural_rendering', True)} "
                    f"nr_passes={setup.get('parameters', {}).get('nr_passes', 1)} interp={multiplier}")
         queues = [_MeasuredQueue(name, queue_totals) for name in
-                  ("receive", "decode", "pack", "vsr", "unpack", "neural", "interpolation", "encode")]
-        (incoming, prepared, packed_queue, vsr_queue, unpacked_queue, neural_queue,
+                  ("receive", "decode", "pack", "vsr", "unpack", "flow", "neural", "interpolation", "encode")]
+        (incoming, prepared, packed_queue, vsr_queue, unpacked_queue, flow_queue, neural_queue,
          interpolation_queue, encoded_queue) = queues
         opened = asyncio.Event()
         max_png_bytes = setup["width"] * setup["height"] * 8 + 1024 * 1024
@@ -817,6 +872,11 @@ async def enhancement_socket(websocket: WebSocket):
                 if lease is not None and not transferred:
                     lease.release()
 
+        def wire_stabilization(first=True):
+            if first and setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info"):
+                return stream.stabilization_info()
+            return {}
+
         async def send_frames():
             """Send completed frames in order and release each origin after its last frame."""
             nonlocal active_credit
@@ -832,7 +892,7 @@ async def enhancement_socket(websocket: WebSocket):
                         timing.processed += 1
                     if direct is None:
                         with timing.measure("output_send"):
-                            metadata = stream.stabilization_info() if output_index == 0 and setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info") else {}
+                            metadata = wire_stabilization(output_index == 0)
                             await asyncio.wait_for(websocket.send_json(dict(type="enhanced", index=output_index,
                                 bytes=len(output), scene_cut=cut, **metadata)), timeout)
                             for offset in range(0, len(output), CHUNK_BYTES):
@@ -846,12 +906,15 @@ async def enhancement_socket(websocket: WebSocket):
                         timing.first_output = round(time.perf_counter() - timing.started, 3)
                     del output
                     if last:
-                        if direct is not None:
-                            with timing.measure("output_send"):
-                                await asyncio.wait_for(websocket.send_json(dict(type="frame_done", index=actual_index,
-                                                                               written=output_index, **(stream.stabilization_info() if actual_index == 0 and setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info") else {}))), timeout)
-                        elif combined:
-                            await asyncio.wait_for(websocket.send_json(dict(type="frame_done", index=actual_index, **(stream.stabilization_info() if actual_index == 0 and setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info") else {}))), timeout)
+                        if direct is not None or combined:
+                            acknowledgment = dict(type="frame_done", index=actual_index,
+                                                  **wire_stabilization(actual_index == 0))
+                            if direct is not None:
+                                acknowledgment["written"] = output_index
+                                with timing.measure("output_send"):
+                                    await asyncio.wait_for(websocket.send_json(acknowledgment), timeout)
+                            else:
+                                await asyncio.wait_for(websocket.send_json(acknowledgment), timeout)
                         active_credit.release()
                     active_credit = None
                 if output_index != output_count:
@@ -878,6 +941,7 @@ async def enhancement_socket(websocket: WebSocket):
                 unpack_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-unpack")
             if setup.get("enable_neural_rendering", True):
                 neural_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-neural")
+                flow_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-flow")
             if combined and setup.get("enable_frame_interpolation", False) and setup["frame_count"] > 1:
                 interpolation_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-interpolation")
             stream = CombinedEnhancementSequence(setup, controller) if combined else EnhancementSequence(setup, controller)
@@ -891,7 +955,9 @@ async def enhancement_socket(websocket: WebSocket):
                 stream.run_vsr, vsr_executor, wait_open=True))
             unpacker = asyncio.create_task(stage_frames(vsr_queue, vsr_worker, unpacked_queue,
                 stream.unpack_vsr, unpack_executor))
-            neural_worker = asyncio.create_task(stage_frames(unpacked_queue, unpacker, neural_queue,
+            flow_worker = asyncio.create_task(stage_frames(unpacked_queue, unpacker, flow_queue,
+                getattr(stream, "prepare_flow", lambda value, index: value), flow_executor, wait_open=True))
+            neural_worker = asyncio.create_task(stage_frames(flow_queue, flow_worker, neural_queue,
                 stream.run_neural, neural_executor))
             interpolator = asyncio.create_task(stage_frames(neural_queue, neural_worker, interpolation_queue,
                 stream.run_interpolation, interpolation_executor))
@@ -908,8 +974,7 @@ async def enhancement_socket(websocket: WebSocket):
                 ready = dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
                     output_count=output_count, width=setup["target_width"], height=setup["target_height"],
                     channels=setup["channels"])
-                if setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info"):
-                    ready.update(stream.stabilization_info())
+                ready.update(wire_stabilization())
                 if direct is not None:
                     ready["direct_output"] = True
                 await websocket.send_json(ready)
@@ -921,7 +986,7 @@ async def enhancement_socket(websocket: WebSocket):
                 with anyio.CancelScope(shield=True):
                     # Stop the whole pipeline before closing native owners; each
                     # stage retains its origin credit until its worker settles.
-                    tasks = (receiver, decoder, packer, vsr_worker, unpacker,
+                    tasks = (receiver, decoder, packer, vsr_worker, unpacker, flow_worker,
                              neural_worker, interpolator, encoder, sender)
                     for task in tasks:
                         if task is not None and not task.done():
@@ -958,8 +1023,7 @@ async def enhancement_socket(websocket: WebSocket):
                             if item is not None:
                                 item[5].release()
         done = dict(type="done", stats=stream.stats)
-        if setup.get("gpu_stabilization", False) and hasattr(stream, "stabilization_info"):
-            done.update(stream.stabilization_info())
+        done.update(wire_stabilization())
         if direct is not None:
             done["direct_output"] = dict(count=output_count, width=setup["target_width"], height=setup["target_height"],
                                          channels=3 if direct.format == "jpg" else setup["channels"])
@@ -979,7 +1043,7 @@ async def enhancement_socket(websocket: WebSocket):
             receiver.cancel()
             with suppress(BaseException):
                 await receiver
-        for owner in (encode_executor, interpolation_executor, neural_executor, unpack_executor,
+        for owner in (encode_executor, interpolation_executor, neural_executor, flow_executor, unpack_executor,
                       vsr_executor, pack_executor, cpu_executor, executor):
             if owner is not None:
                 owner.shutdown(wait=True, cancel_futures=True)

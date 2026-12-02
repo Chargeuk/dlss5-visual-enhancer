@@ -32,7 +32,7 @@ class Neural:
         self.closed = False
         self.bridge_logs = []
         self.instances.append(self)
-    def process(self, *, index, rgba, reset, pts):
+    def process(self, *, index, rgba, reset, pts, motion=None):
         assert index == len(self.resets) and pts == index
         self.resets.append(reset)
         self.diagnostics.feature_evaluations += self.settings['native_settings']['nr_passes']
@@ -97,6 +97,7 @@ class ProcessingTests(unittest.TestCase):
             self.assertGreater(stream.timings.stages[name][0],0)
         self.assertEqual(stream.timings.worker_timings['evaluation_wait_seconds'],1.25)
         self.assertEqual(stream.timings.worker_timings['optical_flow_seconds'],.1)
+        self.assertGreater(stream.stats['temporal']['optical_flow_seconds'], .1)
         self.assertNotIn('input_conversion_seconds',stream.timings.worker_timings)
 
     def test_packing_uses_source_guides_and_is_bypassed_without_vsr(self):
@@ -146,10 +147,10 @@ class ProcessingTests(unittest.TestCase):
 
     def test_gpu_backend_falls_back_before_first_output_and_never_midstream(self):
         class FailingNeural(Neural):
-            def process(self, *, index, rgba, reset, pts):
+            def process(self, *, index, rgba, reset, pts, motion=None):
                 if self.settings.get("gpu_stabilization") and index == self.failure_index:
                     raise RuntimeError("native stabilization unavailable")
-                return super().process(index=index, rgba=rgba, reset=reset, pts=pts)
+                return super().process(index=index, rgba=rgba, reset=reset, pts=pts, motion=motion)
         setup = dict(self.setup, gpu_stabilization=True)
         with patch.object(module, "DLSSFrameSession", FailingNeural):
             FailingNeural.failure_index = 0
@@ -504,6 +505,42 @@ class SocketTests(unittest.TestCase):
                     socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
             finally: UnpackSequence.release.set()
         self.assertTrue(UnpackSequence.instances[-1].closed.wait(3))
+
+    def test_flow_stage_overlaps_ordered_neural_processing(self):
+        class FlowSequence(FakeSequence):
+            release = threading.Event()
+            second_flow = threading.Event()
+            flow_threads = []
+            neural_threads = []
+            def prepare_flow(self, data, index):
+                self.flow_threads.append(threading.get_ident())
+                if index == 1:
+                    self.second_flow.set()
+                return data
+            def run_neural(self, data, index):
+                self.neural_threads.append(threading.get_ident())
+                if index == 0:
+                    self.entered.set()
+                    if not self.release.wait(5):
+                        raise RuntimeError("test timeout")
+                return data
+        FlowSequence.release.clear(); FlowSequence.second_flow.clear()
+        FlowSequence.flow_threads = []; FlowSequence.neural_threads = []
+        with patch.object(module, 'EnhancementSequence', FlowSequence):
+            try:
+                with self.connect() as socket:
+                    socket.send_json(self.setup); socket.receive_json()
+                    self.send_frame(socket, 0)
+                    self.assertTrue(FlowSequence.instances[-1].entered.wait(2))
+                    self.send_frame(socket, 1)
+                    self.assertTrue(FlowSequence.second_flow.wait(2))
+                    self.assertNotEqual(FlowSequence.flow_threads[0], FlowSequence.neural_threads[0])
+                    FlowSequence.release.set()
+                    for index in range(2):
+                        self.assertEqual(socket.receive_json()['index'], index); socket.receive_bytes()
+                    socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'], 'done')
+            finally:
+                FlowSequence.release.set()
 
     def test_neural_owner_affinity_overlap_and_worker_loss_code(self):
         class NeuralSequence(FakeSequence):

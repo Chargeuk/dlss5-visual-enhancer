@@ -283,6 +283,7 @@ class DLSSFrameSession:
         cuda_video: bool = False,
         composition_mask: object | None = None,
         gpu_stabilization: bool = False,
+        external_host_flow: bool = False,
     ) -> None:
         del input_width, input_height, warmup_frames
         if frame_count is not None and (
@@ -352,9 +353,10 @@ class DLSSFrameSession:
             and self._input_float is not None
             and self._shimmer_suppression > 0.0
         )
+        self._external_host_flow = bool(external_host_flow)
         self._host_flow = (
             cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
-            if self._host_stabilizer_enabled
+            if self._host_stabilizer_enabled and not self._external_host_flow
             else None
         )
         if self._host_stabilizer_enabled:
@@ -560,42 +562,51 @@ class DLSSFrameSession:
         if current:
             self._temporal_status_cache = current
 
-    def _stabilize_host_composition(self, *, reset: bool) -> None:
+    def _stabilize_host_composition(self, *, reset: bool, motion: np.ndarray | None = None) -> None:
         """Stabilize model-created detail after all composition controls."""
         if not self._host_stabilizer_enabled:
             return
         assert self._input_float is not None and self._output_float is not None
         current_source = self._input_float
         current_residual = self._output_float - current_source
-        flow_started = time.perf_counter()
-        # Use the original float-to-byte conversion so cached luma stays bit-exact.
-        current_gray = cv2.cvtColor(
-            np.clip(current_source * 255.0, 0.0, 255.0).astype(np.uint8),
-            cv2.COLOR_RGB2GRAY,
-        )
-        previous_gray = self._host_previous_gray
-        if reset or self._host_previous_source is None or self._host_previous_residual is None:
-            self._host_previous_source = current_source.copy()
-            self._host_previous_residual = current_residual.copy()
-            self._host_previous_gray = current_gray
-            self.process_timings["host_grayscale_seconds"] += time.perf_counter() - flow_started
-            return
-        if previous_gray is None:
-            previous_gray = cv2.cvtColor(
-                np.clip(self._host_previous_source * 255.0, 0.0, 255.0).astype(np.uint8),
+        if self._external_host_flow:
+            if reset or self._host_previous_source is None or self._host_previous_residual is None:
+                self._host_previous_source = current_source.copy()
+                self._host_previous_residual = current_residual.copy()
+                return
+            if motion is None or motion.dtype != np.float32 or motion.shape != (*current_source.shape[:2], 2):
+                raise ValueError("Missing or invalid indexed host stabilization flow.")
+            flow = motion
+        else:
+            flow_started = time.perf_counter()
+            # Use the original float-to-byte conversion so cached luma stays bit-exact.
+            current_gray = cv2.cvtColor(
+                np.clip(current_source * 255.0, 0.0, 255.0).astype(np.uint8),
                 cv2.COLOR_RGB2GRAY,
             )
-        self._host_previous_gray = current_gray
-        self.process_timings["host_grayscale_seconds"] += time.perf_counter() - flow_started
-        host_flow_started = time.perf_counter()
-        assert self._host_flow is not None
-        # DIS directly estimates the requested current -> previous field.
-        flow = self._host_flow.calc(current_gray, previous_gray, None)
-        self.process_timings["host_flow_seconds"] += time.perf_counter() - host_flow_started
-        self.process_timings["optical_flow_seconds"] += time.perf_counter() - flow_started
+            previous_gray = self._host_previous_gray
+            if reset or self._host_previous_source is None or self._host_previous_residual is None:
+                self._host_previous_source = current_source.copy()
+                self._host_previous_residual = current_residual.copy()
+                self._host_previous_gray = current_gray
+                self.process_timings["host_grayscale_seconds"] += time.perf_counter() - flow_started
+                return
+            if previous_gray is None:
+                previous_gray = cv2.cvtColor(
+                    np.clip(self._host_previous_source * 255.0, 0.0, 255.0).astype(np.uint8),
+                    cv2.COLOR_RGB2GRAY,
+                )
+            self._host_previous_gray = current_gray
+            self.process_timings["host_grayscale_seconds"] += time.perf_counter() - flow_started
+            host_flow_started = time.perf_counter()
+            assert self._host_flow is not None
+            # DIS directly estimates the requested current -> previous field.
+            flow = self._host_flow.calc(current_gray, previous_gray, None)
+            self.process_timings["host_flow_seconds"] += time.perf_counter() - host_flow_started
+            self.process_timings["optical_flow_seconds"] += time.perf_counter() - flow_started
 
         stabilization_started = time.perf_counter()
-        height, width = current_gray.shape
+        height, width = current_source.shape[:2]
         assert self._host_grid_x is not None and self._host_grid_y is not None
         map_x = self._host_grid_x + flow[..., 0]
         map_y = self._host_grid_y + flow[..., 1]
@@ -664,7 +675,6 @@ class DLSSFrameSession:
         pts: int,
         output_buffer: np.ndarray | None = None,
     ) -> tuple[np.ndarray, int]:
-        del motion
         if self.controller.cancel.is_set():
             raise Cancelled("Render stopped by user.")
         if self.closed:
@@ -721,7 +731,7 @@ class DLSSFrameSession:
             )
             self.process_timings["evaluation_wait_seconds"] += evaluate
 
-        self._stabilize_host_composition(reset=bool(reset))
+        self._stabilize_host_composition(reset=bool(reset), motion=motion)
 
         started = time.perf_counter()
         np.multiply(
