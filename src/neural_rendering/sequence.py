@@ -105,6 +105,49 @@ class _SequenceTimings:
             self.log("neural_reported_s " + " ".join(fields))
 
 
+
+class _FrameBudget:
+    """Reserve one conservative whole-origin allowance until every output is sent.
+
+    This bounds Python-owned frame representations independent of clip length. It
+    is an admission estimate, not a measurement of allocator use. Native/GPU
+    scratch and driver allocations are separate and still need device-specific
+    capacity validation; history is reserved until the native sessions close.
+    """
+    FRAME_LIMIT = 2
+
+    def __init__(self, setup, multiplier):
+        input_pixels = setup["width"] * setup["height"]
+        output_pixels = setup["target_width"] * setup["target_height"]
+        grid = 8 if multiplier == 3 else multiplier
+        levels = (grid.bit_length() - 1) if multiplier > 1 else 0
+        max_png = input_pixels * 8 + 1024 * 1024
+        # Includes encoded input copies, PNG/PIL/NumPy conversion buffers,
+        # VSR conversion temporaries, generated RGBA frames and an output PNG.
+        # The generous coefficients also cover temporary arrays during a cascade.
+        self.per_frame_bytes = (3 * max_png + 128 * input_pixels
+                                + (256 + 64 * grid) * output_pixels + 2 * 1024 * 1024)
+        # Persistent source/guide state and each interpolation stage's history
+        # remain charged independently of a particular input's lifetime.
+        self.history_bytes = 32 * input_pixels + (64 + 64 * levels) * output_pixels
+        self.limit_bytes = self.history_bytes + self.FRAME_LIMIT * self.per_frame_bytes
+        self.frames = self.peak_frames = 0
+        self.peak_bytes = self.history_bytes
+        self._credits = asyncio.BoundedSemaphore(self.FRAME_LIMIT)
+
+    async def acquire(self):
+        await self._credits.acquire()
+        self.frames += 1
+        self.peak_frames = max(self.peak_frames, self.frames)
+        self.peak_bytes = max(self.peak_bytes, self.history_bytes + self.frames * self.per_frame_bytes)
+
+    def release(self):
+        if self.frames <= 0:
+            raise RuntimeError("Frame reservation released twice.")
+        self.frames -= 1
+        self._credits.release()
+
+
 def validate_setup(value):
     if not isinstance(value, dict) or value.get("version") not in (1, 2):
         raise ValueError("VTS temporal enhancement protocol version 1 or 2 is required.")
@@ -323,6 +366,8 @@ async def enhancement_socket(websocket: WebSocket):
     await websocket.accept()
     controller = JobController()
     receiver = processing = stream = executor = None
+    budget = incoming = None
+    active_credit = False
     complete = False
     timing = _SequenceTimings()
     timing.log("start")
@@ -341,6 +386,9 @@ async def enhancement_socket(websocket: WebSocket):
                    f"nr_passes={setup.get('parameters', {}).get('nr_passes', 1)} interp={multiplier}")
         incoming = asyncio.Queue(maxsize=1)
         max_png_bytes = setup["width"] * setup["height"] * 8 + 1024 * 1024
+        budget = _FrameBudget(setup, multiplier)
+        timing.log(f"receive_budget slots={budget.FRAME_LIMIT} per_frame_bytes={budget.per_frame_bytes} "
+                   f"history_bytes={budget.history_bytes} limit_bytes={budget.limit_bytes} native_scratch=excluded")
 
         async def receive_frames():
             try:
@@ -351,15 +399,25 @@ async def enhancement_socket(websocket: WebSocket):
                     size = header.get("bytes")
                     if isinstance(size, bool) or not isinstance(size, int) or not 0 < size <= max_png_bytes:
                         raise ValueError("Invalid PNG payload length.")
-                    data = bytearray()
-                    while len(data) < size:
-                        chunk = await asyncio.wait_for(websocket.receive_bytes(), timeout)
-                        if not chunk or len(chunk) > CHUNK_BYTES or len(data) + len(chunk) > size:
-                            raise ValueError("Invalid PNG chunk length.")
-                        data.extend(chunk)
-                        timing.input_bytes += len(chunk)
-                    timing.received += 1
-                    await incoming.put((index, data))
+                    # Reserve the entire origin's working-set allowance before reading
+                    # payload bytes, avoiding double charges between later stages.
+                    await budget.acquire()
+                    owned = True
+                    try:
+                        data = bytearray()
+                        while len(data) < size:
+                            chunk = await asyncio.wait_for(websocket.receive_bytes(), timeout)
+                            if not chunk or len(chunk) > CHUNK_BYTES or len(data) + len(chunk) > size:
+                                raise ValueError("Invalid PNG chunk length.")
+                            data.extend(chunk)
+                            timing.input_bytes += len(chunk)
+                        timing.received += 1
+                        await incoming.put((index, data))
+                        owned = False  # The queue now owns the reservation.
+                        del data, chunk
+                    finally:
+                        if owned:
+                            budget.release()
                 if await asyncio.wait_for(websocket.receive_json(), timeout) != {"type": "end"}:
                     raise ValueError("Expected the end of the frame sequence.")
                 await incoming.put(None)
@@ -372,6 +430,9 @@ async def enhancement_socket(websocket: WebSocket):
             try:
                 done, _ = await asyncio.wait((waiting, receiver), return_when=asyncio.FIRST_COMPLETED)
                 if receiver in done and not receiver.cancelled() and receiver.exception() is not None:
+                    # A simultaneously delivered queue item otherwise loses its owner.
+                    if waiting.done() and waiting.result() is not None:
+                        budget.release()
                     raise receiver.exception()
                 return await waiting
             finally:
@@ -401,6 +462,7 @@ async def enhancement_socket(websocket: WebSocket):
                 for index in range(setup["frame_count"]):
                     with timing.measure("input_wait"):
                         actual_index, png = await next_input()
+                    active_credit = True
                     processing = asyncio.create_task(run(stream.push_frames if combined else stream.push, png, actual_index))
                     frames, cut = await asyncio.shield(processing)
                     timing.processed += 1
@@ -424,11 +486,13 @@ async def enhancement_socket(websocket: WebSocket):
                         timing.sent += 1
                         if timing.first_output is None:
                             timing.first_output = round(time.perf_counter() - timing.started, 3)
-                        del output
+                        del output, chunk
                     del frame, frames, processing
                     processing = None
                     if combined:
                         await asyncio.wait_for(websocket.send_json(dict(type="frame_done", index=index)), timeout)
+                    budget.release()
+                    active_credit = False
                 if output_index != output_count:
                     raise RuntimeError("Interpolation returned an incomplete output sequence.")
                 end = await next_input()
@@ -442,11 +506,22 @@ async def enhancement_socket(websocket: WebSocket):
                         receiver.cancel()
                     if not complete:
                         controller.stop()
+                    with suppress(BaseException):
+                        await receiver
                     if processing is not None and not processing.done():
                         with suppress(Exception):
                             await asyncio.shield(processing)
-                    with timing.measure("cleanup"):
-                        await run(lambda: stream.close(abort=not complete or controller.cancel.is_set()))
+                    try:
+                        with timing.measure("cleanup"):
+                            await run(lambda: stream.close(abort=not complete or controller.cancel.is_set()))
+                    finally:
+                        if active_credit:
+                            budget.release()
+                            active_credit = False
+                        while not incoming.empty():
+                            item = incoming.get_nowait()
+                            if item is not None:
+                                budget.release()
         await websocket.send_json(dict(type="done", stats=stream.stats))
         timing.status = "complete"
     except (WebSocketDisconnect, asyncio.CancelledError):
@@ -468,4 +543,7 @@ async def enhancement_socket(websocket: WebSocket):
         if timing.queue_started is not None and not timing.queue_finished:
             elapsed = time.perf_counter() - timing.queue_started
             timing.stages["queue"] = (1, elapsed, elapsed)
+        if budget is not None:
+            timing.log(f"receive_peak frames={budget.peak_frames}/{budget.FRAME_LIMIT} "
+                       f"bytes={budget.peak_bytes}/{budget.limit_bytes} remaining={budget.frames}")
         timing.summary()

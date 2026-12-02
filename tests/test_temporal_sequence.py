@@ -1,3 +1,4 @@
+import asyncio
 import io
 import sys
 import threading
@@ -135,6 +136,35 @@ class FakeSequence:
         self.threads.append(threading.get_ident()); self.closed.set()
 
 
+class BudgetTests(unittest.IsolatedAsyncioTestCase):
+    async def test_frame_and_byte_reservations_bound_admission_and_cancel_cleanly(self):
+        setup=dict(width=128,height=96,target_width=192,target_height=144)
+        budget=module._FrameBudget(setup, 4)
+        self.assertGreater(budget.history_bytes,0)
+        self.assertEqual(budget.limit_bytes,budget.history_bytes+2*budget.per_frame_bytes)
+        await budget.acquire(); await budget.acquire()
+        waiting=asyncio.create_task(budget.acquire())
+        await asyncio.sleep(0)
+        self.assertFalse(waiting.done())
+        self.assertEqual(budget.frames,2)
+        self.assertEqual(budget.peak_bytes,budget.limit_bytes)
+        budget.release()
+        await waiting
+        self.assertEqual(budget.frames,2)
+        blocked=asyncio.create_task(budget.acquire())
+        await asyncio.sleep(0)
+        blocked.cancel()
+        with self.assertRaises(asyncio.CancelledError): await blocked
+        budget.release(); budget.release()
+        self.assertEqual(budget.frames,0)
+        larger=module._FrameBudget(dict(setup,target_width=384,target_height=288),8)
+        self.assertGreater(larger.limit_bytes,budget.limit_bytes)
+        # Length is irrelevant to both per-frame and persistent-history budgets.
+        self.assertEqual(module._FrameBudget(dict(setup,frame_count=1),4).limit_bytes,
+                         module._FrameBudget(dict(setup,frame_count=1000000),4).limit_bytes)
+
+
+
 class SocketTests(unittest.TestCase):
     def setUp(self):
         FakeSequence.instances=[]; FakeSequence.block=False; FakeSequence.fail=False
@@ -176,6 +206,50 @@ class SocketTests(unittest.TestCase):
         self.assertIn('processed=0 sent=0/2',end)
         self.assertIn('first_output_s=none',end)
         self.assertTrue(FakeSequence.instances[-1].closed.is_set())
+
+    def test_slow_processing_bounds_admission_and_drains_after_disconnect(self):
+        class BlockedSequence(FakeSequence):
+            release=threading.Event()
+            def push(self,data,index):
+                if index == 0:
+                    self.entered.set()
+                    if not self.release.wait(5): raise RuntimeError('test timeout')
+                return super().push(data,index)
+        class ObservedBudget(module._FrameBudget):
+            instances=[]
+            blocked=threading.Event()
+            def __init__(self,*args):
+                super().__init__(*args); self.instances.append(self)
+            async def acquire(self):
+                if self._credits.locked(): self.blocked.set()
+                await super().acquire()
+        for disconnect in (False,True):
+            with self.subTest(disconnect=disconnect):
+                FakeSequence.instances=[]; ObservedBudget.instances=[]
+                ObservedBudget.blocked.clear(); BlockedSequence.release.clear()
+                with patch.object(module,'EnhancementSequence',BlockedSequence), \
+                     patch.object(module,'_FrameBudget',ObservedBudget):
+                    try:
+                        with self.connect() as socket:
+                            socket.send_json(dict(self.setup,frame_count=3)); socket.receive_json()
+                            for index in range(3): self.send_frame(socket,index)
+                            self.assertTrue(BlockedSequence.instances[-1].entered.wait(2))
+                            self.assertTrue(ObservedBudget.blocked.wait(2))
+                            budget=ObservedBudget.instances[-1]
+                            self.assertEqual(budget.frames,2)
+                            self.assertLessEqual(budget.peak_bytes,budget.limit_bytes)
+                            BlockedSequence.release.set()
+                            if not disconnect:
+                                for index in range(3):
+                                    self.assertEqual(socket.receive_json()['index'],index)
+                                    self.assertEqual(socket.receive_bytes(),self.png)
+                                socket.send_json(dict(type='end'))
+                                self.assertEqual(socket.receive_json()['type'],'done')
+                    finally:
+                        BlockedSequence.release.set()
+                    self.assertTrue(BlockedSequence.instances[-1].closed.wait(3))
+                    self.assertEqual(ObservedBudget.instances[-1].frames,0)
+                    self.assertLessEqual(ObservedBudget.instances[-1].peak_frames,2)
 
     def test_one_output_per_input_same_worker_and_reusable_slot(self):
         for _ in range(2):
