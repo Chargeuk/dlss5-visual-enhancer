@@ -175,6 +175,7 @@ class FakeSequence:
     def run_vsr(self,data,index): return data
     def unpack_vsr(self,data,index): return data
     def run_neural(self,data,index): return data
+    def run_interpolation(self,data,index): return data
     def push_neural(self,data,index): return self.push_unpacked(data,index)
     def push_unpacked(self,data,index): return self.push_vsr(data,index)
     def push_vsr(self,data,index): return self.push_packed(data,index)

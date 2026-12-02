@@ -1,4 +1,5 @@
 import io
+import threading
 import unittest
 from fractions import Fraction
 from types import SimpleNamespace
@@ -163,6 +164,52 @@ class CombinedTests(unittest.TestCase):
         self.assertRegex(waits, r'input_wait=[0-9.]+/2/[0-9.]+')
         self.assertTrue(any('input_prepare=' in line for line in lines))
         self.assertTrue(all(len(line)<300 for line in lines))
+
+    def test_interpolation_owner_affinity_and_overlap_with_encoding(self):
+        class TrackedInterpolation(NativeInterpolation):
+            owners=[]; second=threading.Event(); calls=0
+            def __init__(self,*args,**kwargs):
+                self.owners.append(threading.get_ident())
+                super().__init__(*args,**kwargs)
+            def process_frame(self,*args,**kwargs):
+                self.owners.append(threading.get_ident())
+                type(self).calls+=1
+                if self.calls == 2: self.second.set()
+                return super().process_frame(*args,**kwargs)
+            def close(self):
+                self.owners.append(threading.get_ident())
+                super().close()
+        TrackedInterpolation.owners=[]; TrackedInterpolation.calls=0; TrackedInterpolation.second.clear()
+        entered=threading.Event(); release=threading.Event(); encoder_threads=[]
+        original_encode=sequence.encode_frame
+        def slow_encode(*args):
+            encoder_threads.append(threading.get_ident())
+            if len(encoder_threads)==1:
+                entered.set()
+                if not release.wait(5): raise RuntimeError('test timeout')
+            return original_encode(*args)
+        app=Starlette(routes=[WebSocketRoute('/vts/enhance_sequence',sequence.enhancement_socket)])
+        with patch.object(interpolation,'DirectDLSSGSession',TrackedInterpolation), \
+             patch.object(sequence,'encode_frame',side_effect=slow_encode):
+            try:
+                with TestClient(app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                    socket.send_json(dict(self.setup,frame_count=2)); socket.receive_json()
+                    data=temporal.png((20,20,20,180))
+                    socket.send_json(dict(type='frame',index=0,bytes=len(data))); socket.send_bytes(data)
+                    self.assertTrue(entered.wait(2))
+                    socket.send_json(dict(type='frame',index=1,bytes=len(data))); socket.send_bytes(data)
+                    self.assertTrue(TrackedInterpolation.second.wait(2))
+                    self.assertNotEqual(TrackedInterpolation.owners[0],encoder_threads[0])
+                    release.set()
+                    for index in range(2):
+                        for _ in range(1 if index==0 else 2):
+                            header=socket.receive_json(); received=bytearray()
+                            while len(received)<header['bytes']: received.extend(socket.receive_bytes())
+                        self.assertEqual(socket.receive_json(),dict(type='frame_done',index=index))
+                    socket.send_json(dict(type='end')); self.assertEqual(socket.receive_json()['type'],'done')
+            finally: release.set()
+        self.assertEqual(len(TrackedInterpolation.owners),4)
+        self.assertEqual(len(set(TrackedInterpolation.owners)),1)
 
     def test_combined_rgb_output_has_no_added_alpha_channel(self):
         stream=sequence.CombinedEnhancementSequence(dict(self.setup,channels=3,frame_count=2),JobController())

@@ -356,6 +356,9 @@ class EnhancementSequence:
     def push_pixels_unpacked(self, value, index):
         return self.run_neural(value, index)
 
+    def run_interpolation(self, value, index):
+        return value
+
     def push_neural(self, value, index):
         rgba, cut = value
         return self.encode(rgba), cut
@@ -462,9 +465,12 @@ class CombinedEnhancementSequence(EnhancementSequence):
         rgba, cut = self.push_pixels_unpacked(value, index)
         return self._interpolate_frames(rgba, index, cut)
 
-    def push_frames_neural(self, value, index):
+    def run_interpolation(self, value, index):
         rgba, cut = value
         return self._interpolate_frames(rgba, index, cut)
+
+    def push_frames_neural(self, value, index):
+        return self.run_interpolation(value, index)
 
     def _interpolate_frames(self, rgba, index, cut):
         frames = []
@@ -493,8 +499,8 @@ class CombinedEnhancementSequence(EnhancementSequence):
 async def enhancement_socket(websocket: WebSocket):
     await websocket.accept()
     controller = JobController()
-    receiver = decoder = packer = vsr_worker = unpacker = neural_worker = processing = stream = executor = cpu_executor = pack_executor = vsr_executor = unpack_executor = neural_executor = None
-    budget = incoming = prepared = packed_queue = vsr_queue = unpacked_queue = neural_queue = None
+    receiver = decoder = packer = vsr_worker = unpacker = neural_worker = interpolator = processing = stream = executor = cpu_executor = pack_executor = vsr_executor = unpack_executor = neural_executor = interpolation_executor = None
+    budget = incoming = prepared = packed_queue = vsr_queue = unpacked_queue = neural_queue = interpolation_queue = None
     failures = []
     active_credit = False
     complete = False
@@ -519,6 +525,7 @@ async def enhancement_socket(websocket: WebSocket):
         vsr_queue = asyncio.Queue(maxsize=1)
         unpacked_queue = asyncio.Queue(maxsize=1)
         neural_queue = asyncio.Queue(maxsize=1)
+        interpolation_queue = asyncio.Queue(maxsize=1)
         opened = asyncio.Event()
         max_png_bytes = setup["width"] * setup["height"] * 8 + 1024 * 1024
         budget = _FrameBudget(setup, multiplier)
@@ -637,6 +644,8 @@ async def enhancement_socket(websocket: WebSocket):
                 unpack_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-unpack")
             if setup.get("enable_neural_rendering", True):
                 neural_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-neural")
+            if combined and setup.get("enable_frame_interpolation", False) and setup["frame_count"] > 1:
+                interpolation_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-interpolation")
             stream = CombinedEnhancementSequence(setup, controller) if combined else EnhancementSequence(setup, controller)
             stream.timings = timing
             receiver = asyncio.create_task(receive_frames())
@@ -650,13 +659,15 @@ async def enhancement_socket(websocket: WebSocket):
                 stream.unpack_vsr, unpack_executor))
             neural_worker = asyncio.create_task(stage_frames(unpacked_queue, unpacker, neural_queue,
                 stream.run_neural, neural_executor))
+            interpolator = asyncio.create_task(stage_frames(neural_queue, neural_worker, interpolation_queue,
+                stream.run_interpolation, interpolation_executor))
             try:
                 with timing.measure("open"):
                     processing = asyncio.create_task(run(stream.open_vsr, owner=vsr_executor))
                     await asyncio.shield(processing)
                     processing = asyncio.create_task(run(stream.open_neural, owner=neural_executor))
                     await asyncio.shield(processing)
-                    processing = asyncio.create_task(run(stream.open_after_neural))
+                    processing = asyncio.create_task(run(stream.open_after_neural, owner=interpolation_executor))
                     await asyncio.shield(processing)
                 opened.set()
                 await websocket.send_json(dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
@@ -665,15 +676,16 @@ async def enhancement_socket(websocket: WebSocket):
                 output_index = 0
                 for index in range(setup["frame_count"]):
                     with timing.measure("input_wait"):
-                        actual_index, value = await next_item(neural_queue, neural_worker)
+                        actual_index, value = await next_item(interpolation_queue, interpolator)
                     active_credit = True
-                    process = stream.push_frames_neural if combined else stream.push_neural
-                    processing = asyncio.create_task(run(process, value, actual_index))
-                    frames, cut = await asyncio.shield(processing)
+                    if combined:
+                        frames, cut = value
+                    else:
+                        processing = asyncio.create_task(run(stream.push_neural, value, actual_index))
+                        frame, cut = await asyncio.shield(processing)
+                        frames = [frame]
                     timing.processed += 1
                     del value
-                    if not combined:
-                        frames = [frames]
                     for frame in frames:
                         if combined:
                             processing = asyncio.create_task(run(stream.encode, frame))
@@ -700,7 +712,7 @@ async def enhancement_socket(websocket: WebSocket):
                     active_credit = False
                 if output_index != output_count:
                     raise RuntimeError("Interpolation returned an incomplete output sequence.")
-                end = await next_item(neural_queue, neural_worker)
+                end = await next_item(interpolation_queue, interpolator)
                 if end is not None:
                     raise ValueError("Unexpected frames after the end of the sequence.")
                 complete = True
@@ -719,6 +731,8 @@ async def enhancement_socket(websocket: WebSocket):
                         unpacker.cancel()
                     if not neural_worker.done():
                         neural_worker.cancel()
+                    if not interpolator.done():
+                        interpolator.cancel()
                     if not complete:
                         controller.stop()
                     with suppress(BaseException):
@@ -733,13 +747,15 @@ async def enhancement_socket(websocket: WebSocket):
                         await unpacker
                     with suppress(BaseException):
                         await neural_worker
+                    with suppress(BaseException):
+                        await interpolator
                     if processing is not None and not processing.done():
                         with suppress(Exception):
                             await asyncio.shield(processing)
                     try:
                         with timing.measure("cleanup"):
                             try:
-                                await run(lambda: stream.close_after_neural(abort=not complete or controller.cancel.is_set()))
+                                await run(lambda: stream.close_after_neural(abort=not complete or controller.cancel.is_set()), owner=interpolation_executor)
                             finally:
                                 try:
                                     await run(lambda: stream.close_neural(abort=not complete or controller.cancel.is_set()), owner=neural_executor)
@@ -749,7 +765,7 @@ async def enhancement_socket(websocket: WebSocket):
                         if active_credit:
                             budget.release()
                             active_credit = False
-                        for queue in (incoming, prepared, packed_queue, vsr_queue, unpacked_queue, neural_queue):
+                        for queue in (incoming, prepared, packed_queue, vsr_queue, unpacked_queue, neural_queue, interpolation_queue):
                             while not queue.empty():
                                 item = queue.get_nowait()
                                 if item is not None:
@@ -770,6 +786,8 @@ async def enhancement_socket(websocket: WebSocket):
             receiver.cancel()
             with suppress(BaseException):
                 await receiver
+        if interpolation_executor is not None:
+            interpolation_executor.shutdown(wait=True, cancel_futures=True)
         if neural_executor is not None:
             neural_executor.shutdown(wait=True, cancel_futures=True)
         if unpack_executor is not None:
