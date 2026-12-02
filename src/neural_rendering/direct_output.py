@@ -10,7 +10,7 @@ import re
 import secrets
 import stat
 import tempfile
-from contextlib import nullcontext, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from pathlib import Path
 
 from PIL import Image
@@ -221,23 +221,61 @@ class DirectOutput:
                 self.bytes_written += size
                 return size
 
+    def prepare_jpeg(self, index, rgba):
+        """Prepare immutable JPEG artifacts without touching the journal or files.
+
+        The optional lossless context precedes the numbered JPEG. This method may
+        run concurrently; the caller must retain the input until it returns.
+        """
+        assert self.format == 'jpg'
+        with ExitStack() as images:
+            with (self.timings.measure('direct_prepare') if self.timings is not None else nullcontext()):
+                pixels = rgba if self.channels == 4 else rgba[..., :3]
+                image = images.enter_context(Image.fromarray(pixels))
+                if image.mode == 'RGBA':
+                    jpeg = images.enter_context(Image.new('RGB', image.size, 'white'))
+                    with image.getchannel('A') as alpha:
+                        jpeg.paste(image, mask=alpha)
+                else:
+                    jpeg = image
+
+            def encode(save):
+                with io.BytesIO() as buffer:
+                    with (self.timings.measure('direct_encode') if self.timings is not None else nullcontext()):
+                        save(buffer)
+                    return buffer.getvalue()
+
+            files = []
+            if index in self.tail:
+                files.append((f'.vts-context-{index:06d}.png', encode(
+                    lambda target: image.save(target, format='PNG', compress_level=1))))
+            filename = f'{self.prefix}_{self.start + index:06d}.jpg'
+            files.append((filename, encode(lambda target: jpeg.save(
+                target, format='JPEG', quality=95 if self.quality == 101 else self.quality, optimize=True))))
+            return tuple(files)
+
+    def write_prepared(self, files):
+        """Write prepared artifacts serially and return the numbered output size."""
+        size = 0
+        for filename, data in files:
+            with (self.timings.measure('direct_write') if self.timings is not None else nullcontext()):
+                with self._create(filename) as output:
+                    output.write(data)
+                size = len(data)
+                self.bytes_written += size
+        return size
+
     def write(self, index, rgba):
         """Encode one output and its optional lossless context before acknowledging."""
+        if self.format == 'jpg':
+            return self.write_prepared(self.prepare_jpeg(index, rgba))
         pixels = rgba if self.channels == 4 else rgba[..., :3]
         with Image.fromarray(pixels) as image:
             if index in self.tail:
                 self._encode_to_file(f'.vts-context-{index:06d}.png',
                                      lambda target: image.save(target, format='PNG', compress_level=1))
             filename = f'{self.prefix}_{self.start + index:06d}.{self.format}'
-            if self.format == 'jpg':
-                with Image.new('RGB', image.size, 'white') as jpeg:
-                    if image.mode == 'RGBA':
-                        with image.getchannel('A') as alpha:
-                            jpeg.paste(image, mask=alpha)
-                    else:
-                        jpeg.paste(image)
-                    return self._encode_to_file(filename, lambda target: jpeg.save(
-                        target, format='JPEG', quality=95 if self.quality == 101 else self.quality, optimize=True))
+
             if self.format == 'webp':
                 lossless = self.quality == 101
                 return self._encode_to_file(filename, lambda target: image.save(
