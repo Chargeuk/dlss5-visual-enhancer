@@ -4,6 +4,7 @@ import collections
 import struct
 import subprocess
 import threading
+from contextlib import nullcontext
 from fractions import Fraction
 
 import numpy as np
@@ -82,6 +83,7 @@ class DirectDLSSGSession:
         self._log_thread.start()
         self.closed = False
         self._next_index = 0
+        self.timings = None
         try:
             self._setup(frame_count)
         except BaseException:
@@ -147,6 +149,33 @@ class DirectDLSSGSession:
             raise ValueError(f"DLSSG motion field has unexpected shape {vectors.shape}.")
         assert self.process.stdin is not None
         assert self.process.stdout is not None
+        with self.timings.measure("interpolation_native_pipe_write") if self.timings else nullcontext():
+            self._write_frame(color, vectors, timestamp, reset)
+        self._next_index += 1
+        with self.timings.measure("interpolation_native_reply_wait") if self.timings else nullcontext():
+            magic, status, generated, disabled = struct.unpack(
+                "<4I", _read_exact(self.process.stdout, struct.calcsize("<4I"))
+            )
+        if magic != FRAME_OUT_MAGIC or status:
+            app_log.error("dlssg", f"DLSSG evaluation failed at frame {self._next_index - 1} (status {status})", self.log_text()[-500:])
+            raise RuntimeError(
+                f"DLSSG evaluation failed at input frame {self._next_index - 1} "
+                f"(status {status}).\n{self.log_text()}"
+            )
+        if generated > self.generated_count or (disabled and generated):
+            raise RuntimeError("DLSSG worker returned an invalid generated-frame count.")
+        if disabled:
+            return []
+        frames = []
+        with self.timings.measure("interpolation_native_result_read") if self.timings else nullcontext():
+            for _ in range(generated):
+                # Each returned array owns its storage until downstream users release it.
+                frame = np.empty((self.height, self.width, 4), dtype=np.uint8)
+                _read_into_exact(self.process.stdout, frame)
+                frames.append(frame)
+        return frames
+
+    def _write_frame(self, color, vectors, timestamp, reset):
         _write_all(
             self.process.stdin,
             struct.pack(
@@ -162,28 +191,6 @@ class DirectDLSSGSession:
         _write_all(self.process.stdin, color)
         _write_all(self.process.stdin, vectors)
         self.process.stdin.flush()
-        self._next_index += 1
-        magic, status, generated, disabled = struct.unpack(
-            "<4I", _read_exact(self.process.stdout, struct.calcsize("<4I"))
-        )
-        if magic != FRAME_OUT_MAGIC or status:
-            app_log.error("dlssg", f"DLSSG evaluation failed at frame {self._next_index - 1} (status {status})", self.log_text()[-500:])
-            raise RuntimeError(
-                f"DLSSG evaluation failed at input frame {self._next_index - 1} "
-                f"(status {status}).\n{self.log_text()}"
-            )
-        if generated > self.generated_count or (disabled and generated):
-            raise RuntimeError("DLSSG worker returned an invalid generated-frame count.")
-        if disabled:
-            return []
-        frames = []
-        for _ in range(generated):
-            # Each returned array owns its storage until every downstream user
-            # releases it. Reading into it avoids three full-frame copies.
-            frame = np.empty((self.height, self.width, 4), dtype=np.uint8)
-            _read_into_exact(self.process.stdout, frame)
-            frames.append(frame)
-        return frames
 
     def abort(self) -> None:
         if self.process.poll() is None:

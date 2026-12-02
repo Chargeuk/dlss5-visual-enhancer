@@ -21,7 +21,7 @@ from ..core import app_log
 from ..core.gpu_selection import resolve_runtime_ai_gpu
 from ..core.jobs import Cancelled, JobController, queued_socket_job
 from ..core.runtime import DLSSFrameSession, prepare_runtime, resolve_native_settings, resolve_upscaling_mode, verify_feature_18
-from ..core.neural_worker import WorkerLost, RECOVERY_CODE
+from ..core.neural_worker import WorkerLost, RECOVERY_CODE, RemoteFrameSession, FrameTicket
 from ..settings.storage import processing_gpu_settings
 from ..upscale.image.processor import srgb_to_worker, worker_to_srgb
 from ..upscale.video.models import UpscaleOptions
@@ -29,9 +29,9 @@ from ..upscale.video.native import RTXVideoSession, probe_capabilities
 from .direct_output import DirectOutput
 from .video.guides import TemporalGuideGenerator
 from .video.models import ConversionOptions
-from ..frame_interpolation.stream import InterpolationStream
+from ..frame_interpolation.stream import InterpolationStream, MotionSource, GeneratedBatch
 from ..frame_interpolation.processor import PreparedFrame, TimedFrame
-from ..frame_interpolation.guides import Guide
+from ..frame_interpolation.guides import Guide, PreparedGuide, EstimatedGuide
 
 CHUNK_BYTES = 256 * 1024
 IDLE_TIMEOUT = 120
@@ -86,8 +86,9 @@ class _SequenceTimings:
             if not isinstance(timings, dict):
                 return
             for key in ("evaluation_wait_seconds", "input_transfer_seconds", "output_transfer_seconds",
-                        "input_conversion_seconds", "output_conversion_seconds", "optical_flow_seconds",
-                        "stabilization_seconds", *(f"host_{name}_seconds" for name in
+                        "input_conversion_seconds", "output_conversion_seconds", "ipc_seconds", "native_wall_seconds", "optical_flow_seconds",
+                        "stabilization_seconds", "slot_wait_seconds", "command_write_seconds", "reply_wait_seconds",
+                        *(f"host_{name}_seconds" for name in
                         ("grayscale", "flow", "warp", "confidence", "neighborhood", "blend"))):
                 value = timings.get(key)
                 if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
@@ -104,7 +105,16 @@ class _SequenceTimings:
                   ("png_decode", "input_prepare", "guides", "host_grayscale", "host_flow"),
                   ("vsr_convert", "vsr_native", "neural_worker"),
                   ("interpolation", "interpolation_guide_prepare", "interpolation_native_round_trip",
-                   "interpolation_output_assembly", "png_encode", "output_send"))
+                   "interpolation_output_assembly", "png_encode", "output_send"),
+                  ("neural_prepare", "neural_evaluate", "neural_finish"),
+                  ("interpolation_motion_grayscale", "interpolation_motion_scene_check"),
+                  ("interpolation_motion_estimate", "interpolation_motion_resize"),
+                  ("interpolation_motion_download", "interpolation_motion_finish"),
+                  ("interpolation_native_pipe_write", "interpolation_native_reply_wait"),
+                  ("interpolation_native_result_read",),
+                  ("interpolation_motion_prepare_worker", "interpolation_motion_estimate_worker"),
+                  ("interpolation_motion_finish_worker", "interpolation_generate_worker"),
+                  ("interpolation_assemble_worker",))
         if 'direct_encode' in self.stages or 'direct_write' in self.stages:
             groups += (("direct_prepare", "direct_encode", "direct_write", "direct_job_dispatch_to_write"),)
         for names in groups:
@@ -116,12 +126,18 @@ class _SequenceTimings:
         if self.worker_timings:
             aliases = (("evaluation_wait_seconds", "eval_wait"), ("input_transfer_seconds", "in_transfer"),
                        ("output_transfer_seconds", "out_transfer"), ("input_conversion_seconds", "in_convert"),
-                       ("output_conversion_seconds", "out_convert"), ("optical_flow_seconds", "flow"),
+                       ("output_conversion_seconds", "out_convert"), ("ipc_seconds", "ipc_wall"),
+                       ("native_wall_seconds", "native_wall"), ("optical_flow_seconds", "flow"),
                        ("stabilization_seconds", "stabilize"),
                        *((f"host_{name}_seconds", f"host_{name}") for name in
                          ("grayscale", "flow", "warp", "confidence", "neighborhood", "blend")))
             fields = [f"{label}={self.worker_timings[key]:.3f}" for key, label in aliases if key in self.worker_timings]
             self.log("neural_reported_s " + " ".join(fields))
+            handoff = (("slot_wait_seconds", "slot_wait"), ("command_write_seconds", "command_write"),
+                       ("reply_wait_seconds", "reply_wait"))
+            fields = [f"{label}={self.worker_timings[key]:.3f}" for key, label in handoff if key in self.worker_timings]
+            if fields:
+                self.log("neural_handoff_s " + " ".join(fields))
 
 
 
@@ -149,6 +165,11 @@ class _FrameBudget:
         # Persistent source/guide state and each interpolation stage's history
         # remain charged independently of a particular input's lifetime.
         self.history_bytes = 32 * input_pixels + (81 + 64 * levels) * output_pixels
+        # Three leased neural shared-memory slots persist for the session.
+        if setup.get("enable_neural_rendering", True):
+            self.history_bytes += 99 * output_pixels
+        if multiplier > 1:
+            self.per_frame_bytes += 24 * output_pixels
         self.frame_limit = setup.get("frame_limit", self.DEFAULT_FRAME_LIMIT)
         self.limit_bytes = (self.history_bytes + self.frame_limit * self.per_frame_bytes
                             if self.frame_limit else None)
@@ -186,7 +207,7 @@ def _queued_bytes(value, seen=None):
         return int(value.nbytes)
     if isinstance(value, (bytes, bytearray, memoryview)):
         return len(value)
-    if isinstance(value, (PreparedFrame, TimedFrame, Guide)):
+    if isinstance(value, (PreparedFrame, TimedFrame, Guide, PreparedGuide, EstimatedGuide, MotionSource, GeneratedBatch, FrameTicket)):
         return sum(_queued_bytes(getattr(value, name), seen) for name in value.__dataclass_fields__)
     if isinstance(value, (tuple, list, deque)):
         return sum(_queued_bytes(part, seen) for part in value)
@@ -343,6 +364,9 @@ class EnhancementSequence:
         self._flow_next_index = 0
         self._flow_float = self._flow_rgb = self._flow_gray_a = self._flow_gray_b = None
         self._first_neural_done = threading.Event()
+        self._socket_pipeline = False
+        self._split_neural = False
+        self._neural_prepare_index = 0
         self.timings = _SequenceTimings()
 
     def open(self):
@@ -378,8 +402,14 @@ class EnhancementSequence:
                 native_settings=resolve_native_settings(options), gpu=gpu,
                 runtime_bundle=prepared.runtime_bundle, controller=self.controller,
                 recover_reset_frames=False, external_host_flow=True)
+            self._split_neural = self._socket_pipeline and DLSSFrameSession is RemoteFrameSession
+            if self._split_neural:
+                self._neural_kwargs["pipelined_frames"] = True
             enabled = float(self._neural_kwargs["native_settings"].get("shimmer_suppression", 0.0)) > 0
             requested = enabled and self.setup.get("gpu_stabilization", False)
+            if self._split_neural:
+                # Shared XY slots are only needed by the external host stabilizer.
+                self._neural_kwargs["external_host_flow"] = enabled and not requested
             self.stabilization_backend = ("native_gpu_residual" if requested else
                 "host_final_composed_residual" if enabled else "disabled")
             if requested:
@@ -400,6 +430,8 @@ class EnhancementSequence:
                 self.neural.abort()
             self.neural = None
         self._neural_kwargs.pop("gpu_stabilization", None)
+        if self._split_neural:
+            self._neural_kwargs["external_host_flow"] = True
         self.stabilization_fallback_reason = str(exc) or type(exc).__name__
         self.stabilization_backend = "host_final_composed_residual"
         self.timings.log(f"GPU stabilization unavailable; using host: {self.stabilization_fallback_reason}")
@@ -578,6 +610,54 @@ class EnhancementSequence:
             raise Cancelled("Sequence stopped.")
         return rgba, cut
 
+    def prepare_neural_split(self, value, index):
+        if self.controller.cancel.is_set():
+            raise Cancelled("Sequence stopped.")
+        if index != self._neural_prepare_index:
+            raise ValueError("Input frames must arrive once, in sequence.")
+        rgba, guide, motion = value
+        with self.timings.measure("neural_prepare"):
+            ticket = self.neural.prepare_frame(index=index, rgba=rgba, reset=guide.reset, pts=index, motion=motion)
+        self._neural_prepare_index += 1
+        # Only frame zero can be replayed after GPU stabilization fallback.
+        replay = value if index == 0 and self.stabilization_backend == "native_gpu_residual" else None
+        return ticket, bool(index and guide.reset), replay
+
+    def evaluate_neural_split(self, value, index):
+        if self.controller.cancel.is_set():
+            raise Cancelled("Sequence stopped.")
+        if index != self.next_index:
+            raise ValueError("Input frames must arrive once, in sequence.")
+        ticket, cut, replay = value
+        with self.timings.measure("neural_evaluate"):
+            try:
+                ticket = self.neural.evaluate_frame(ticket)
+                if index == 0:
+                    verify_feature_18(self.neural.bridge_logs, self.neural.structured_status())
+            except Exception as exc:
+                if self.stabilization_backend != "native_gpu_residual" or self.controller.cancel.is_set():
+                    raise
+                if index:
+                    raise RuntimeError("GPU stabilization failed after output began; restart the sequence from frame zero.") from exc
+                self._fallback_stabilization(exc)
+                rgba, guide, motion = replay
+                ticket = self.neural.prepare_frame(index=index, rgba=rgba, reset=guide.reset, pts=index, motion=motion)
+                ticket = self.neural.evaluate_frame(ticket)
+                verify_feature_18(self.neural.bridge_logs, self.neural.structured_status())
+        if index == 0:
+            self._first_neural_done.set()
+        self.scene_cuts += int(cut)
+        self.next_index += 1
+        return ticket, cut
+
+    def finish_neural_split(self, value, index):
+        ticket, cut = value
+        with self.timings.measure("neural_finish"):
+            rgba, _ = self.neural.finish_frame(ticket)
+        if self.controller.cancel.is_set():
+            raise Cancelled("Sequence stopped.")
+        return rgba, cut
+
     def close_without_vsr(self, *, abort=False):
         try:
             self.close_after_neural(abort=abort)
@@ -698,6 +778,38 @@ class CombinedEnhancementSequence(EnhancementSequence):
         self.output_frames += len(frames)
         return frames, cut
 
+    def prepare_motion_interpolation(self, value, index):
+        with self.timings.measure("interpolation_motion_prepare_worker"):
+            rgba, cut = value
+            return self.interpolation.prepare_motion_rgba(rgba, index, force_reset=cut)
+
+    def estimate_motion_interpolation(self, value, index):
+        with self.timings.measure("interpolation_motion_estimate_worker"):
+            return self.interpolation.estimate_motion_rgba(value, index)
+
+    def finish_motion_interpolation(self, value, index):
+        with self.timings.measure("interpolation_motion_finish_worker"):
+            return self.interpolation.finish_motion_rgba(value, index)
+
+    def generate_interpolation(self, value, index):
+        with self.timings.measure("interpolation_generate_worker"):
+            with self.timings.measure("interpolation"):
+                return self.interpolation.generate_rgba(value, index)
+
+    def assemble_interpolation(self, batch, index):
+        with self.timings.measure("interpolation_assemble_worker"):
+            generated, cut = self.interpolation.assemble_rgba(batch, index)
+            rgba = batch.rgba
+            frames = []
+            for header, pixels in generated:
+                if header["type"] == "repeat":
+                    pixels = self.previous if header["source_index"] == index - 1 else rgba
+                frames.append(pixels)
+            self.previous = rgba
+            frames.append(rgba)
+            self.output_frames += len(frames)
+            return frames, cut
+
     def interpolation_motion_info(self):
         if self.final_motion_info is not None:
             return self.final_motion_info
@@ -721,6 +833,8 @@ async def enhancement_socket(websocket: WebSocket):
     receiver = decoder = packer = vsr_worker = unpacker = neural_worker = flow_worker = interpolation_preparer = interpolator = encoder = sender = processing = stream = executor = cpu_executor = pack_executor = vsr_executor = unpack_executor = flow_executor = neural_executor = interpolation_prepare_executor = interpolation_executor = encode_executor = jpeg_executor = None
     budget = incoming = prepared = packed_queue = vsr_queue = unpacked_queue = flow_queue = neural_queue = interpolation_prepared_queue = interpolation_queue = encoded_queue = None
     queues = []
+    pipeline_tasks = []
+    extra_executors = []
     queue_totals = _QueueTotals()
     failures = []
     direct = None
@@ -748,15 +862,20 @@ async def enhancement_socket(websocket: WebSocket):
                    f"vsr_quality={setup.get('vsr_quality', 4)} nr={setup.get('enable_neural_rendering', True)} "
                    f"nr_passes={setup.get('parameters', {}).get('nr_passes', 1)} interp={multiplier}")
         use_interpolation = combined and setup.get("enable_frame_interpolation", False) and setup["frame_count"] > 1
-        names = ["receive", "decode", "pack", "vsr", "unpack", "flow", "neural"]
+        use_split_neural = setup.get("enable_neural_rendering", True) and DLSSFrameSession is RemoteFrameSession
+        names = ["receive", "decode", "pack", "vsr", "unpack", "flow"]
+        if use_split_neural:
+            names.extend(("neural_prepare", "neural_evaluate"))
+        names.append("neural")
         if use_interpolation:
-            names.append("interpolation_prepare")
+            names.extend(("motion_prepare", "motion_estimate", "motion_finish", "generation"))
         names.extend(("interpolation", "encode"))
         queues = [_MeasuredQueue(name, queue_totals) for name in names]
-        incoming, prepared, packed_queue, vsr_queue, unpacked_queue, flow_queue, neural_queue = queues[:7]
-        if use_interpolation:
-            interpolation_prepared_queue = queues[7]
-        interpolation_queue, encoded_queue = queues[-2:]
+        by_name = {queue.name: queue for queue in queues}
+        incoming, prepared = by_name["receive"], by_name["decode"]
+        packed_queue, vsr_queue = by_name["pack"], by_name["vsr"]
+        unpacked_queue, flow_queue, neural_queue = by_name["unpack"], by_name["flow"], by_name["neural"]
+        interpolation_queue, encoded_queue = by_name["interpolation"], by_name["encode"]
         opened = asyncio.Event()
         max_png_bytes = setup["width"] * setup["height"] * 8 + 1024 * 1024
         budget = _FrameBudget(setup, multiplier)
@@ -1109,30 +1228,7 @@ async def enhancement_socket(websocket: WebSocket):
                 interpolation_prepare_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-interpolation-guide")
             stream = CombinedEnhancementSequence(setup, controller) if combined else EnhancementSequence(setup, controller)
             stream.timings = timing
-            receiver = asyncio.create_task(receive_frames())
-            decoder = asyncio.create_task(stage_frames(incoming, receiver, prepared,
-                lambda png, index: stream.decode_prepare(png), cpu_executor, measure_input_wait=True))
-            packer = asyncio.create_task(stage_frames(prepared, decoder, packed_queue,
-                stream.pack_prepared, pack_executor, wait_open=True))
-            vsr_worker = asyncio.create_task(stage_frames(packed_queue, packer, vsr_queue,
-                stream.run_vsr, vsr_executor, wait_open=True))
-            unpacker = asyncio.create_task(stage_frames(vsr_queue, vsr_worker, unpacked_queue,
-                stream.unpack_vsr, unpack_executor))
-            flow_worker = asyncio.create_task(stage_frames(unpacked_queue, unpacker, flow_queue,
-                getattr(stream, "prepare_flow", lambda value, index: value), flow_executor, wait_open=True))
-            neural_worker = asyncio.create_task(stage_frames(flow_queue, flow_worker, neural_queue,
-                stream.run_neural, neural_executor))
-            if use_interpolation:
-                interpolation_preparer = asyncio.create_task(stage_frames(neural_queue, neural_worker, interpolation_prepared_queue,
-                    stream.prepare_interpolation, interpolation_prepare_executor, wait_open=True))
-                interpolation_source, interpolation_producer = interpolation_prepared_queue, interpolation_preparer
-                interpolation_function = stream.run_prepared_interpolation
-            else:
-                interpolation_source, interpolation_producer = neural_queue, neural_worker
-                interpolation_function = stream.run_interpolation
-            interpolator = asyncio.create_task(stage_frames(interpolation_source, interpolation_producer, interpolation_queue,
-                interpolation_function, interpolation_executor))
-            encoder = asyncio.create_task(encode_jpeg_frames() if jpeg_executor is not None else encode_frames())
+            stream._socket_pipeline = True
             try:
                 with timing.measure("open"):
                     processing = asyncio.create_task(run(stream.open_vsr, owner=vsr_executor))
@@ -1142,6 +1238,55 @@ async def enhancement_socket(websocket: WebSocket):
                     processing = asyncio.create_task(run(stream.open_after_neural, owner=interpolation_executor))
                     await asyncio.shield(processing)
                 opened.set()
+                receiver = asyncio.create_task(receive_frames())
+                decoder = asyncio.create_task(stage_frames(incoming, receiver, prepared,
+                    lambda png, index: stream.decode_prepare(png), cpu_executor, measure_input_wait=True))
+                packer = asyncio.create_task(stage_frames(prepared, decoder, packed_queue,
+                    stream.pack_prepared, pack_executor, wait_open=True))
+                vsr_worker = asyncio.create_task(stage_frames(packed_queue, packer, vsr_queue,
+                    stream.run_vsr, vsr_executor, wait_open=True))
+                unpacker = asyncio.create_task(stage_frames(vsr_queue, vsr_worker, unpacked_queue,
+                    stream.unpack_vsr, unpack_executor))
+                flow_worker = asyncio.create_task(stage_frames(unpacked_queue, unpacker, flow_queue,
+                    getattr(stream, "prepare_flow", lambda value, index: value), flow_executor, wait_open=True))
+                pipeline_tasks.extend((receiver, decoder, packer, vsr_worker, unpacker, flow_worker))
+                if getattr(stream, "_split_neural", False):
+                    neural_prep_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-neural-prepare")
+                    neural_finish_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-neural-finish")
+                    extra_executors.extend((neural_prep_executor, neural_finish_executor))
+                    neural_prep = asyncio.create_task(stage_frames(flow_queue, flow_worker, by_name["neural_prepare"],
+                        stream.prepare_neural_split, neural_prep_executor))
+                    neural_eval = asyncio.create_task(stage_frames(by_name["neural_prepare"], neural_prep, by_name["neural_evaluate"],
+                        stream.evaluate_neural_split, neural_executor))
+                    neural_worker = asyncio.create_task(stage_frames(by_name["neural_evaluate"], neural_eval, neural_queue,
+                        stream.finish_neural_split, neural_finish_executor))
+                    pipeline_tasks.extend((neural_prep, neural_eval, neural_worker))
+                else:
+                    neural_worker = asyncio.create_task(stage_frames(flow_queue, flow_worker, neural_queue,
+                        stream.run_neural, neural_executor))
+                    pipeline_tasks.append(neural_worker)
+                if use_interpolation:
+                    motion_estimate_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-motion-estimate")
+                    motion_finish_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-motion-finish")
+                    assembly_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-interpolation-assembly")
+                    extra_executors.extend((motion_estimate_executor, motion_finish_executor, assembly_executor))
+                    motion_prepare = asyncio.create_task(stage_frames(neural_queue, neural_worker, by_name["motion_prepare"],
+                        stream.prepare_motion_interpolation, interpolation_prepare_executor))
+                    motion_estimate = asyncio.create_task(stage_frames(by_name["motion_prepare"], motion_prepare, by_name["motion_estimate"],
+                        stream.estimate_motion_interpolation, motion_estimate_executor))
+                    motion_finish = asyncio.create_task(stage_frames(by_name["motion_estimate"], motion_estimate, by_name["motion_finish"],
+                        stream.finish_motion_interpolation, motion_finish_executor))
+                    generation = asyncio.create_task(stage_frames(by_name["motion_finish"], motion_finish, by_name["generation"],
+                        stream.generate_interpolation, interpolation_executor))
+                    interpolator = asyncio.create_task(stage_frames(by_name["generation"], generation, interpolation_queue,
+                        stream.assemble_interpolation, assembly_executor))
+                    pipeline_tasks.extend((motion_prepare, motion_estimate, motion_finish, generation, interpolator))
+                else:
+                    interpolator = asyncio.create_task(stage_frames(neural_queue, neural_worker, interpolation_queue,
+                        stream.run_interpolation, interpolation_executor))
+                    pipeline_tasks.append(interpolator)
+                encoder = asyncio.create_task(encode_jpeg_frames() if jpeg_executor is not None else encode_frames())
+                pipeline_tasks.append(encoder)
                 ready = dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
                     output_count=output_count, width=setup["target_width"], height=setup["target_height"],
                     channels=setup["channels"])
@@ -1152,6 +1297,7 @@ async def enhancement_socket(websocket: WebSocket):
                     ready["direct_output"] = True
                 await websocket.send_json(ready)
                 sender = asyncio.create_task(send_frames())
+                pipeline_tasks.append(sender)
                 await asyncio.shield(sender)
                 complete = True
             finally:
@@ -1159,8 +1305,7 @@ async def enhancement_socket(websocket: WebSocket):
                 with anyio.CancelScope(shield=True):
                     # Stop the whole pipeline before closing native owners; each
                     # stage retains its origin credit until its worker settles.
-                    tasks = (receiver, decoder, packer, vsr_worker, unpacker, flow_worker,
-                             neural_worker, interpolation_preparer, interpolator, encoder, sender)
+                    tasks = pipeline_tasks
                     for task in tasks:
                         if task is not None and not task.done():
                             task.cancel()
@@ -1216,7 +1361,7 @@ async def enhancement_socket(websocket: WebSocket):
             receiver.cancel()
             with suppress(BaseException):
                 await receiver
-        for owner in (jpeg_executor, encode_executor, interpolation_executor, interpolation_prepare_executor, neural_executor, flow_executor, unpack_executor,
+        for owner in (*extra_executors, jpeg_executor, encode_executor, interpolation_executor, interpolation_prepare_executor, neural_executor, flow_executor, unpack_executor,
                       vsr_executor, pack_executor, cpu_executor, executor):
             if owner is not None:
                 owner.shutdown(wait=True, cancel_futures=True)

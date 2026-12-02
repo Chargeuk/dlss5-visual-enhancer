@@ -103,7 +103,7 @@ class CombinedTests(unittest.TestCase):
     def test_socket_prepares_next_guide_while_native_evaluation_waits(self):
         entered, next_prepared, release = threading.Event(), threading.Event(), threading.Event()
         original_native = NativeInterpolation.process_frame
-        original_prepare = interpolation.InterpolationStream.prepare_rgba
+        original_prepare = interpolation.InterpolationStream.prepare_motion_rgba
         def native(session, rgba, motion, timestamp, *, reset):
             if timestamp == 0:
                 entered.set()
@@ -116,7 +116,7 @@ class CombinedTests(unittest.TestCase):
                 next_prepared.set()
             return result
         app = Starlette(routes=[WebSocketRoute('/vts/enhance_sequence', sequence.enhancement_socket)])
-        with patch.object(NativeInterpolation, 'process_frame', native), patch.object(interpolation.InterpolationStream, 'prepare_rgba', prepare):
+        with patch.object(NativeInterpolation, 'process_frame', native), patch.object(interpolation.InterpolationStream, 'prepare_motion_rgba', prepare):
             with TestClient(app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
                 try:
                     socket.send_json(dict(self.setup, frame_count=2))

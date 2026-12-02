@@ -171,6 +171,29 @@ class ProcessingTests(unittest.TestCase):
                 stream.push(png((21,21,21,255)), 1)
             stream.close(abort=True)
 
+    def test_split_shared_host_flow_is_allocated_only_when_needed_and_on_fallback(self):
+        with patch.object(module, "RemoteFrameSession", Neural):
+            for shimmer, gpu, expected in ((0, False, False), (.7, False, True), (.7, True, False)):
+                with self.subTest(shimmer=shimmer, gpu=gpu):
+                    setup = dict(self.setup, target_width=128, target_height=96,
+                                 parameters={'nr_passes': 2, 'shimmer_suppression': shimmer},
+                                 gpu_stabilization=gpu)
+                    stream = module.EnhancementSequence(setup, JobController())
+                    stream._socket_pipeline = True
+                    stream.open()
+                    self.assertEqual(stream.neural.settings['external_host_flow'], expected)
+                    if gpu:
+                        old = stream.neural
+                        stream._fallback_stabilization(RuntimeError('GPU unavailable'))
+                        self.assertTrue(old.closed)
+                        self.assertTrue(stream.neural.settings['external_host_flow'])
+                        self.assertNotIn('gpu_stabilization', stream.neural.settings)
+                    stream.close(abort=True)
+            stream = module.EnhancementSequence(dict(self.setup, parameters={'nr_passes': 2}), JobController())
+            stream.open()
+            self.assertTrue(stream.neural.settings['external_host_flow'])
+            stream.close(abort=True)
+
     def test_gpu_setup_is_boolean_and_independent_of_protocol(self):
         for version in (1, 2):
             self.assertTrue(module.validate_setup(dict(self.setup, version=version, gpu_stabilization=True))["gpu_stabilization"])
@@ -682,6 +705,47 @@ class SocketTests(unittest.TestCase):
                     finally: NeuralSequence.release.set()
                 self.assertEqual(len(set(NeuralSequence.owner_threads)),1)
                 self.assertTrue(NeuralSequence.instances[-1].closed.wait(3))
+
+    def test_split_neural_socket_overlaps_stages_and_cleans_up(self):
+        class SplitSequence(FakeSequence):
+            prepared_second = threading.Event()
+            evaluated = []
+            finished = []
+            stage_threads = {}
+            def open_neural(self): self._split_neural = True
+            def prepare_neural_split(self, data, index):
+                self.stage_threads.setdefault('prepare', threading.get_ident())
+                if index == 1: self.prepared_second.set()
+                return data
+            def evaluate_neural_split(self, data, index):
+                self.stage_threads.setdefault('evaluate', threading.get_ident())
+                if index == 0 and not self.prepared_second.wait(5):
+                    raise RuntimeError('preparation did not overlap evaluation')
+                self.evaluated.append(index)
+                return data
+            def finish_neural_split(self, data, index):
+                self.stage_threads.setdefault('finish', threading.get_ident())
+                self.finished.append(index)
+                return data
+        SplitSequence.prepared_second.clear()
+        SplitSequence.evaluated = []
+        SplitSequence.finished = []
+        SplitSequence.stage_threads = {}
+        sentinel = object()
+        with patch.object(module, 'EnhancementSequence', SplitSequence), \
+             patch.object(module, 'DLSSFrameSession', sentinel), \
+             patch.object(module, 'RemoteFrameSession', sentinel):
+            with self.connect() as socket:
+                socket.send_json(self.setup); self.assertEqual(socket.receive_json()['type'], 'ready')
+                self.send_frame(socket, 0); self.send_frame(socket, 1)
+                for index in range(2):
+                    self.assertEqual(socket.receive_json()['index'], index); socket.receive_bytes()
+                socket.send_json(dict(type='end'))
+                self.assertEqual(socket.receive_json()['type'], 'done')
+        self.assertEqual(SplitSequence.evaluated, [0, 1])
+        self.assertEqual(SplitSequence.finished, [0, 1])
+        self.assertEqual(len(set(SplitSequence.stage_threads.values())), 3)
+        self.assertTrue(SplitSequence.instances[-1].closed.wait(3))
 
     def test_short_and_long_streams_keep_admission_bounded(self):
         for count in (2,30):

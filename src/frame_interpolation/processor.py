@@ -74,7 +74,12 @@ class DLSSGStage:
         previous = self.previous
         force_reset = self.previous is not None and frame.segment != self.previous.segment
         with self.timings.measure("interpolation_guide_prepare") if self.timings else nullcontext():
+            self.guides.timings = self.timings
             guide = self.guides.process(frame.rgba, force_reset=force_reset)
+        return self.finish_guide(frame, guide, force_reset=force_reset)
+
+    def finish_guide(self, frame: TimedFrame, guide: Guide, *, force_reset: bool) -> PreparedFrame:
+        previous = self.previous
         if previous is not None and self.detect_source_cuts and guide.reset and not force_reset:
             frame = replace(frame, segment=previous.segment + 1)
             force_reset = True
@@ -87,6 +92,7 @@ class DLSSGStage:
 
     def evaluate(self, prepared: PreparedFrame) -> list[TimedFrame]:
         frame = prepared.frame
+        self.session.timings = self.timings
         with self.timings.measure("interpolation_native_round_trip") if self.timings else nullcontext():
             generated = self.session.process_frame(
                 frame.rgba,

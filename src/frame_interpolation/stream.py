@@ -6,6 +6,7 @@ import anyio
 import io
 import json
 from contextlib import nullcontext, suppress
+from dataclasses import dataclass, replace
 from fractions import Fraction
 
 import numpy as np
@@ -19,6 +20,21 @@ from .processor import DLSSGStage, TimedFrame
 
 CHUNK_BYTES = 256 * 1024
 IDLE_TIMEOUT = 120
+
+
+@dataclass(frozen=True, slots=True)
+class MotionSource:
+    frame: TimedFrame
+    motion: object
+    force_reset: bool
+
+
+@dataclass(frozen=True, slots=True)
+class GeneratedBatch:
+    items: tuple[TimedFrame, ...]
+    rgba: np.ndarray
+    cut: bool
+    index: int
 
 
 def validate_setup(value):
@@ -56,6 +72,9 @@ class InterpolationStream:
         self.previous_alpha = None
         self.next_index = 0
         self.prepare_index = 0
+        self.estimate_index = 0
+        self.finish_index = 0
+        self.generate_index = 0
         self.segment = 0
         self.timings = None
 
@@ -102,41 +121,79 @@ class InterpolationStream:
             encoded_outputs.append((header, data))
         return encoded_outputs, cut
 
-    def prepare_rgba(self, rgba, index, *, force_reset=False):
-        """Advance only first-stage guide history on its dedicated owner."""
+    def prepare_motion_rgba(self, rgba, index, *, force_reset=False):
+        """Capture sliding guide history without finalizing cuts or segments."""
         if index != self.prepare_index:
             raise ValueError("Input frames must arrive once, in sequence.")
         if rgba.dtype != np.uint8 or rgba.shape != (self.height, self.width, 4):
             raise ValueError("Expected RGBA8 at the interpolation dimensions.")
-        if force_reset and index:
-            self.segment += 1
-        frame = TimedFrame(rgba, Fraction(index, 30), self.segment, "Source", index)
-        cuts_before = self.stages[0].scene_cuts
-        prepared = self.stages[0].prepare(frame)
-        cut = bool(force_reset and index) or self.stages[0].scene_cuts != cuts_before
-        self.segment = prepared.frame.segment
+        frame = TimedFrame(rgba, Fraction(index, 30), 0, "Source", index)
+        guides = self.stages[0].guides
+        guides.timings = self.stages[0].timings
+        motion = guides.prepare(rgba, force_reset=force_reset)
         self.prepare_index += 1
+        return MotionSource(frame, motion, bool(force_reset))
+
+    def estimate_motion_rgba(self, value, index):
+        if index != self.estimate_index or value.frame.source_index != index:
+            raise ValueError("Input frames must arrive once, in sequence.")
+        guides = self.stages[0].guides
+        guides.timings = self.stages[0].timings
+        result = replace(value, motion=guides.estimate(value.motion))
+        self.estimate_index += 1
+        return result
+
+    def finish_motion_rgba(self, value, index):
+        if index != self.finish_index or value.frame.source_index != index:
+            raise ValueError("Input frames must arrive once, in sequence.")
+        if value.force_reset and index:
+            self.segment += 1
+        frame = replace(value.frame, segment=self.segment)
+        cuts_before = self.stages[0].scene_cuts
+        guides = self.stages[0].guides
+        guides.timings = self.stages[0].timings
+        guide = guides.finish(value.motion)
+        prepared = self.stages[0].finish_guide(frame, guide, force_reset=bool(value.force_reset and index))
+        cut = bool(value.force_reset and index) or self.stages[0].scene_cuts != cuts_before
+        self.segment = prepared.frame.segment
+        self.finish_index += 1
         return prepared, cut
+
+    def prepare_rgba(self, rgba, index, *, force_reset=False):
+        with self.timings.measure("interpolation_guide_prepare") if self.timings else nullcontext():
+            value = self.prepare_motion_rgba(rgba, index, force_reset=force_reset)
+            return self.finish_motion_rgba(self.estimate_motion_rgba(value, index), index)
 
     def push_rgba(self, rgba, index, *, force_reset=False):
         """Synchronous compatibility entry point for in-process callers."""
         return self.evaluate_rgba(self.prepare_rgba(rgba, index, force_reset=force_reset), index)
 
     def evaluate_rgba(self, value, index):
-        """Evaluate prepared inputs and advance native and alpha history in order."""
-        if index != self.next_index:
+        return self.assemble_rgba(self.generate_rgba(value, index), index)
+
+    def generate_rgba(self, value, index):
+        """Run ordered native sessions and retain owned generated arrays."""
+        if index != self.generate_index:
             raise ValueError("Input frames must arrive once, in sequence.")
         prepared, cut = value
+        if prepared.frame.source_index != index:
+            raise ValueError("Input frames must arrive once, in sequence.")
         rgba = prepared.frame.rgba
-        alpha = rgba[..., 3].copy()
         items = self.stages[0].evaluate(prepared)
         for stage in self.stages[1:]:
             expanded = []
             for item in items:
                 expanded.extend(stage.push(item))
             items = expanded
+        self.generate_index += 1
+        return GeneratedBatch(tuple(items), rgba, cut, index)
+
+    def assemble_rgba(self, value, index):
+        if index != self.next_index or value.index != index:
+            raise ValueError("Input frames must arrive once, in sequence.")
         with self.timings.measure("interpolation_output_assembly") if self.timings else nullcontext():
-            return self._assemble_rgba(items, rgba, alpha, index, cut)
+            alpha = value.rgba[..., 3].copy()
+            return self._assemble_rgba(value.items, value.rgba, alpha, index, value.cut)
 
     def _assemble_rgba(self, items, rgba, alpha, index, cut):
         generated = {item.timestamp: item.rgba for item in items if item.provenance == "DLSSG"}

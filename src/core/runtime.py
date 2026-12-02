@@ -706,32 +706,8 @@ class DLSSFrameSession:
         np.multiply(rgba[..., :3], 1.0 / 255.0, out=self._input_float, casting="unsafe")
         self.process_timings["input_conversion_seconds"] += time.perf_counter() - started
 
-        if self.gpu_mode:
-            assert self._cuda_buffers is not None
-            try:
-                upload, evaluate, download = BRIDGE_MANAGER.process_cuda(
-                    self._input_float,
-                    self._output_float,
-                    self._cuda_buffers,
-                    self._host_bridge_settings,
-                    bool(reset),
-                    self._mask_host,
-                    self._cuda_mask,
-                )
-            except NeuralBridgeError:
-                # GPU ON is a strict policy. Never retry through host staging.
-                raise
-            self.process_timings["input_transfer_seconds"] += upload
-            self.process_timings["evaluation_wait_seconds"] += evaluate
-            self.process_timings["output_transfer_seconds"] += download
-        else:
-            evaluate = BRIDGE_MANAGER.process_host(
-                self._input_float, self._output_float, self._host_bridge_settings, bool(reset),
-                self._mask_host,
-            )
-            self.process_timings["evaluation_wait_seconds"] += evaluate
-
-        self._stabilize_host_composition(reset=bool(reset), motion=motion)
+        self.evaluate_float(index=index, source=self._input_float, destination=self._output_float,
+                            reset=reset, pts=pts, motion=motion)
 
         started = time.perf_counter()
         np.multiply(
@@ -743,32 +719,80 @@ class DLSSFrameSession:
         output[..., 3] = rgba[..., 3]
         self.process_timings["output_conversion_seconds"] += time.perf_counter() - started
 
-        transferred = self._input_float.nbytes
-        self.diagnostics.upload_bytes += transferred
-        self.diagnostics.download_bytes += self._output_float.nbytes
-        self.diagnostics.frames += 1
-        self.diagnostics.feature_evaluations += int(self.native_settings.get("nr_passes", 1))
-        self.diagnostics.scene_resets += int(reset and index != 0)
-        self._processed_frames += 1
-        self._next_frame_index += 1
-        self._capture_temporal_status()
-        self._logs.append(
-            json.dumps(
-                {
-                    "event": "frame",
-                    "index": index,
-                    "pts": pts,
-                    "reset": bool(reset),
-                    "ngx_result": "0x00000001",
-                    "memory_path": self.diagnostics.memory_path,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-        )
-        if len(self._logs) > 500:
-            del self._logs[: len(self._logs) - 500]
         return output, int(pts)
+
+    def evaluate_float(self, *, index: int, source: np.ndarray, destination: np.ndarray,
+                       reset: bool, pts: int, motion: np.ndarray | None = None) -> None:
+        """Evaluate owned float buffers in order, including host temporal stabilization."""
+        if self.controller.cancel.is_set():
+            raise Cancelled("Render stopped by user.")
+        if self.closed:
+            raise RuntimeError("The Neural Rendering bridge session is closed.")
+        shape = (self.output_height, self.output_width, 3)
+        if any(a.dtype != np.float32 or a.shape != shape or not a.flags.c_contiguous
+               for a in (source, destination)):
+            raise ValueError("Neural float buffers must be contiguous RGB float32 at final size.")
+        if self._next_frame_index is None:
+            self._next_frame_index = int(index)
+        if index != self._next_frame_index:
+            raise ValueError("Neural Rendering frames must have consecutive uint32 indices.")
+        previous_input, previous_output = self._input_float, self._output_float
+        self._input_float, self._output_float = source, destination
+        try:
+            if self.gpu_mode:
+                assert self._cuda_buffers is not None
+                try:
+                    upload, evaluate, download = BRIDGE_MANAGER.process_cuda(
+                        self._input_float,
+                        self._output_float,
+                        self._cuda_buffers,
+                        self._host_bridge_settings,
+                        bool(reset),
+                        self._mask_host,
+                        self._cuda_mask,
+                    )
+                except NeuralBridgeError:
+                    # GPU ON is a strict policy. Never retry through host staging.
+                    raise
+                self.process_timings["input_transfer_seconds"] += upload
+                self.process_timings["evaluation_wait_seconds"] += evaluate
+                self.process_timings["output_transfer_seconds"] += download
+            else:
+                evaluate = BRIDGE_MANAGER.process_host(
+                    self._input_float, self._output_float, self._host_bridge_settings, bool(reset),
+                    self._mask_host,
+                )
+                self.process_timings["evaluation_wait_seconds"] += evaluate
+
+            self._stabilize_host_composition(reset=bool(reset), motion=motion)
+
+            transferred = self._input_float.nbytes
+            self.diagnostics.upload_bytes += transferred
+            self.diagnostics.download_bytes += self._output_float.nbytes
+            self.diagnostics.frames += 1
+            self.diagnostics.feature_evaluations += int(self.native_settings.get("nr_passes", 1))
+            self.diagnostics.scene_resets += int(reset and index != 0)
+            self._processed_frames += 1
+            self._next_frame_index += 1
+            self._capture_temporal_status()
+            self._logs.append(
+                json.dumps(
+                    {
+                        "event": "frame",
+                        "index": index,
+                        "pts": pts,
+                        "reset": bool(reset),
+                        "ngx_result": "0x00000001",
+                        "memory_path": self.diagnostics.memory_path,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            )
+            if len(self._logs) > 500:
+                del self._logs[: len(self._logs) - 500]
+        finally:
+            self._input_float, self._output_float = previous_input, previous_output
 
     def score_cuda_frame(self, frame: Any, *, color_matrix: int, color_range: int) -> tuple[float, bool]:
         if not self.gpu_mode:

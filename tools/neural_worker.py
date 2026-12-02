@@ -1,6 +1,7 @@
 """Private subprocess entry point; never exposed as a network endpoint."""
 import os
 import sys
+import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ['MERSERK_NEURAL_WORKER'] = '1'
@@ -18,6 +19,7 @@ def main():
     output = os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0)
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     session = memory = token = live = None
+    slots = []
     def snapshot():
         return dict(diagnostics=session.diagnostics,timings=session.process_timings,
                     status=session.structured_status(),logs=session.bridge_logs)
@@ -59,10 +61,25 @@ def main():
                 session = DLSSFrameSession(**request['kwargs'],controller=JobController())
                 token = request['token']
                 shape = (session.output_height,session.output_width,4)
-                rgba = np.ndarray(shape,np.uint8,buffer=memory.buf)
-                result = np.ndarray(shape,np.uint8,buffer=memory.buf,offset=rgba.nbytes)
-                motion = (np.ndarray((*shape[:2],2),np.float32,buffer=memory.buf,offset=rgba.nbytes*2)
-                          if request['kwargs'].get('external_host_flow', False) else None)
+                if request.get('pipelined_frames'):
+                    pixels = shape[0] * shape[1]
+                    external = request['kwargs'].get('external_host_flow', False)
+                    stride = (pixels * (33 if external else 25) + 3) & ~3
+                    slots = []
+                    for i in range(3):
+                        base = i * stride
+                        source = np.ndarray((*shape[:2],3),np.float32,buffer=memory.buf,offset=base)
+                        destination = np.ndarray((*shape[:2],3),np.float32,buffer=memory.buf,offset=base+pixels*12)
+                        flow = (np.ndarray((*shape[:2],2),np.float32,buffer=memory.buf,offset=base+pixels*24)
+                                if external else None)
+                        slots.append((source,destination,flow))
+                    source = destination = flow = None
+                    rgba = result = motion = None
+                else:
+                    rgba = np.ndarray(shape,np.uint8,buffer=memory.buf)
+                    result = np.ndarray(shape,np.uint8,buffer=memory.buf,offset=rgba.nbytes)
+                    motion = (np.ndarray((*shape[:2],2),np.float32,buffer=memory.buf,offset=rgba.nbytes*2)
+                              if request['kwargs'].get('external_host_flow', False) else None)
                 response = snapshot()
             else:
                 if token != request['token'] or session is None:
@@ -73,6 +90,18 @@ def main():
                                     pts=request['pts'],output_buffer=result,
                                     motion=motion if request.get('has_motion') else None)
                     response = snapshot()
+                elif op == 'evaluate_float':
+                    slot = request['slot']
+                    if not isinstance(slot, int) or not 0 <= slot < len(slots):
+                        raise ValueError('Invalid neural frame slot.')
+                    session.native_settings.update(request['settings'])
+                    started = time.perf_counter()
+                    session.evaluate_float(index=request['index'], source=slots[slot][0],
+                                           destination=slots[slot][1], reset=request['reset'],
+                                           pts=request['pts'], motion=slots[slot][2] if request.get('has_motion') else None)
+                    elapsed = time.perf_counter() - started
+                    response = snapshot()
+                    response['native_wall_seconds'] = elapsed
                 elif op == 'mask':
                     session.update_composition_mask(request['selection'],request['feather'])
                     response = snapshot()
@@ -81,6 +110,7 @@ def main():
                     response = snapshot()
                     session = token = None
                     rgba = result = motion = None
+                    slots.clear()
                     memory.close(); memory = None
                 else: raise ValueError('Unknown worker operation')
             send(output,response)
@@ -91,6 +121,7 @@ def main():
             from src.core.neural_bridge import BRIDGE_MANAGER
             fatal = isinstance(exc, (NeuralBridgePoisonedError, OSError)) or bool(BRIDGE_MANAGER._poisoned_reason)
             if not fatal and op == 'open' and memory is not None:
+                slots.clear()
                 memory.close(); memory = None
             send(output,dict(error=str(exc),fatal=fatal))
             if fatal: os._exit(1)

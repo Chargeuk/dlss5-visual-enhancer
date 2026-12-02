@@ -1,6 +1,8 @@
 import sys
 import unittest
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,7 +25,7 @@ class FakeWorker:
             self.opens+=1; self.frames=0
             self.generation+=1
             self.process=SimpleNamespace(poll=lambda:None,pid=1234)
-        elif request['op']=='process':
+        elif request['op'] in ('process', 'evaluate_float'):
             self.calls+=1
             if self.failures:
                 self.failures-=1; self.stop(); raise module.WorkerLost(module.RECOVERY_CODE)
@@ -76,6 +78,77 @@ class WorkerTests(unittest.TestCase):
                 session.process(index=0,rgba=self.pixels,reset=True,pts=0)
             self.assertEqual(self.worker.opens,1)
         finally: session.abort()
+
+    def test_pipeline_conversion_alpha_and_slot_reuse(self):
+        session=module.RemoteFrameSession(**self.kwargs,pipelined_frames=True)
+        try:
+            pixels=np.arange(64*64*4,dtype=np.uint32).astype(np.uint8).reshape(64,64,4)
+            ticket=session.prepare_frame(index=0,rgba=pixels,reset=True,pts=17)
+            source,destination,alpha,_=session._slots[ticket.slot]
+            expected=np.empty_like(source)
+            np.multiply(pixels[...,:3],1.0/255.0,out=expected,casting='unsafe')
+            np.testing.assert_array_equal(source,expected)
+            np.testing.assert_array_equal(alpha,pixels[...,3])
+            destination[:]=source
+            session.evaluate_frame(ticket)
+            result,pts=session.finish_frame(ticket)
+            expected_rgb=np.empty_like(pixels[...,:3])
+            np.copyto(expected_rgb,np.clip(expected,0.0,1.0)*255.0,casting='unsafe')
+            np.testing.assert_array_equal(result[...,:3],expected_rgb)
+            np.testing.assert_array_equal(result[...,3],pixels[...,3])
+            self.assertEqual(pts,17)
+            self.assertTrue(all(item is None for item in session._tickets))
+            session.close()
+        finally: session.abort()
+
+    def test_pipeline_order_and_failure_poison(self):
+        session=module.RemoteFrameSession(**self.kwargs,pipelined_frames=True)
+        try:
+            first=session.prepare_frame(index=0,rgba=self.pixels,reset=True,pts=0)
+            second=session.prepare_frame(index=1,rgba=self.pixels,reset=False,pts=1)
+            session.evaluate_frame(first)
+            with self.assertRaises(ValueError): session.evaluate_frame(first)
+            self.worker.failures=1
+            with self.assertRaises(module.WorkerLost): session.evaluate_frame(second)
+            with self.assertRaises(module.WorkerLost): session.finish_frame(first)
+        finally: session.abort()
+
+    def test_pipeline_slot_wait_observes_cancellation(self):
+        session=module.RemoteFrameSession(**self.kwargs,pipelined_frames=True)
+        try:
+            for i in range(3): session.prepare_frame(index=i,rgba=self.pixels,reset=i==0,pts=i)
+            errors=[]
+            def wait_for_slot():
+                try: session.prepare_frame(index=3,rgba=self.pixels,reset=False,pts=3)
+                except BaseException as exc: errors.append(exc)
+            thread=threading.Thread(target=wait_for_slot)
+            thread.start()
+            self.kwargs['controller'].stop()
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(errors),1)
+            self.assertIsInstance(errors[0],Cancelled)
+        finally: session.abort()
+
+    def test_worker_lock_wait_observes_cancellation(self):
+        worker=module.Worker()
+        controller=JobController()
+        worker.lock.acquire()
+        errors=[]
+        def wait_for_lock():
+            try: worker.call({},controller)
+            except BaseException as exc: errors.append(exc)
+        thread=threading.Thread(target=wait_for_lock)
+        try:
+            thread.start()
+            controller.stop()
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(errors),1)
+            self.assertIsInstance(errors[0],Cancelled)
+        finally:
+            worker.lock.release()
+            thread.join(timeout=2)
 
     def test_video_worker_retries_only_fatal_failures(self):
         @dataclass
