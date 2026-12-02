@@ -65,13 +65,15 @@ class DLSSGStage:
         self.detect_source_cuts = detect_source_cuts
         self.scene_cuts = 0
         self.duplicates = 0
+        self.timings = None
 
     def prepare(self, frame: TimedFrame) -> PreparedFrame:
         # Only the guide worker advances this history. Capture all temporal
         # decisions here so native evaluation can overlap the next preparation.
         previous = self.previous
         force_reset = self.previous is not None and frame.segment != self.previous.segment
-        guide = self.guides.process(frame.rgba, force_reset=force_reset)
+        with self.timings.measure("interpolation_guide_prepare") if self.timings else nullcontext():
+            guide = self.guides.process(frame.rgba, force_reset=force_reset)
         if previous is not None and self.detect_source_cuts and guide.reset and not force_reset:
             frame = replace(frame, segment=previous.segment + 1)
             force_reset = True
@@ -84,12 +86,13 @@ class DLSSGStage:
 
     def evaluate(self, prepared: PreparedFrame) -> list[TimedFrame]:
         frame = prepared.frame
-        generated = self.session.process_frame(
-            frame.rgba,
-            prepared.guide.motion,
-            frame.timestamp,
-            reset=prepared.reset,
-        )
+        with self.timings.measure("interpolation_native_round_trip") if self.timings else nullcontext():
+            generated = self.session.process_frame(
+                frame.rgba,
+                prepared.guide.motion,
+                frame.timestamp,
+                reset=prepared.reset,
+            )
         output: list[TimedFrame] = []
         if not prepared.reset and prepared.previous_timestamp is not None:
             interval = frame.timestamp - prepared.previous_timestamp

@@ -30,6 +30,8 @@ from .direct_output import DirectOutput
 from .video.guides import TemporalGuideGenerator
 from .video.models import ConversionOptions
 from ..frame_interpolation.stream import InterpolationStream
+from ..frame_interpolation.processor import PreparedFrame, TimedFrame
+from ..frame_interpolation.guides import Guide
 
 CHUNK_BYTES = 256 * 1024
 IDLE_TIMEOUT = 120
@@ -99,7 +101,8 @@ class _SequenceTimings:
         groups = (("queue", "open", "input_wait", "cleanup"),
                   ("png_decode", "input_prepare", "guides", "host_grayscale", "host_flow"),
                   ("vsr_convert", "vsr_native", "neural_worker"),
-                  ("interpolation", "png_encode", "output_send"))
+                  ("interpolation", "interpolation_guide_prepare", "interpolation_native_round_trip",
+                   "interpolation_output_assembly", "png_encode", "output_send"))
         if 'direct_encode' in self.stages or 'direct_write' in self.stages:
             groups += (("direct_encode", "direct_write"),)
         for names in groups:
@@ -181,6 +184,8 @@ def _queued_bytes(value, seen=None):
         return int(value.nbytes)
     if isinstance(value, (bytes, bytearray, memoryview)):
         return len(value)
+    if isinstance(value, (PreparedFrame, TimedFrame, Guide)):
+        return sum(_queued_bytes(getattr(value, name), seen) for name in value.__dataclass_fields__)
     if isinstance(value, (tuple, list, deque)):
         return sum(_queued_bytes(part, seen) for part in value)
     return 0
@@ -525,8 +530,14 @@ class EnhancementSequence:
     def push_pixels_unpacked(self, value, index):
         return self.run_neural(self.prepare_flow(value, index), index)
 
+    def prepare_interpolation(self, value, index):
+        return value
+
     def run_interpolation(self, value, index):
         return value
+
+    def run_prepared_interpolation(self, value, index):
+        return self.run_interpolation(value, index)
 
     def push_neural(self, value, index):
         rgba, cut = value
@@ -635,23 +646,40 @@ class CombinedEnhancementSequence(EnhancementSequence):
                 frame_count=self.setup["frame_count"], multiplier=self.setup.get("interpolation_multiplier", 2)),
                 self.controller)
             self.interpolation.open()
+            self.interpolation.timings = self.timings
+            for stage in self.interpolation.stages:
+                stage.timings = self.timings
 
     def push_frames(self, encoded, index):
         rgba, cut = self.push_pixels(encoded, index)
         return self._interpolate_frames(rgba, index, cut)
 
+    def prepare_interpolation(self, value, index):
+        rgba, cut = value
+        if self.interpolation is None:
+            return value, None
+        return value, self.interpolation.prepare_rgba(rgba, index, force_reset=cut)
+
     def run_interpolation(self, value, index):
         rgba, cut = value
         return self._interpolate_frames(rgba, index, cut)
 
-    def push_frames_neural(self, value, index):
-        return self.run_interpolation(value, index)
+    def run_prepared_interpolation(self, value, index):
+        (rgba, cut), prepared = value
+        return self._interpolate_frames(rgba, index, cut, prepared=prepared)
 
-    def _interpolate_frames(self, rgba, index, cut):
+    def push_frames_neural(self, value, index):
+        rgba, cut = value
+        return self._interpolate_frames(rgba, index, cut)
+
+    def _interpolate_frames(self, rgba, index, cut, *, prepared=None):
         frames = []
         if self.interpolation is not None:
             with self.timings.measure("interpolation"):
-                generated, interpolation_cut = self.interpolation.push_rgba(rgba, index, force_reset=cut)
+                if prepared is None:
+                    generated, interpolation_cut = self.interpolation.push_rgba(rgba, index, force_reset=cut)
+                else:
+                    generated, interpolation_cut = self.interpolation.evaluate_rgba(prepared, index)
             cut = cut or interpolation_cut
             for header, pixels in generated:
                 if header["type"] == "repeat":
@@ -674,8 +702,8 @@ class CombinedEnhancementSequence(EnhancementSequence):
 async def enhancement_socket(websocket: WebSocket):
     await websocket.accept()
     controller = JobController()
-    receiver = decoder = packer = vsr_worker = unpacker = neural_worker = flow_worker = interpolator = encoder = sender = processing = stream = executor = cpu_executor = pack_executor = vsr_executor = unpack_executor = flow_executor = neural_executor = interpolation_executor = encode_executor = None
-    budget = incoming = prepared = packed_queue = vsr_queue = unpacked_queue = flow_queue = neural_queue = interpolation_queue = encoded_queue = None
+    receiver = decoder = packer = vsr_worker = unpacker = neural_worker = flow_worker = interpolation_preparer = interpolator = encoder = sender = processing = stream = executor = cpu_executor = pack_executor = vsr_executor = unpack_executor = flow_executor = neural_executor = interpolation_prepare_executor = interpolation_executor = encode_executor = None
+    budget = incoming = prepared = packed_queue = vsr_queue = unpacked_queue = flow_queue = neural_queue = interpolation_prepared_queue = interpolation_queue = encoded_queue = None
     queues = []
     queue_totals = _QueueTotals()
     failures = []
@@ -704,9 +732,9 @@ async def enhancement_socket(websocket: WebSocket):
                    f"vsr_quality={setup.get('vsr_quality', 4)} nr={setup.get('enable_neural_rendering', True)} "
                    f"nr_passes={setup.get('parameters', {}).get('nr_passes', 1)} interp={multiplier}")
         queues = [_MeasuredQueue(name, queue_totals) for name in
-                  ("receive", "decode", "pack", "vsr", "unpack", "flow", "neural", "interpolation", "encode")]
+                  ("receive", "decode", "pack", "vsr", "unpack", "flow", "neural", "interpolation_prepare", "interpolation", "encode")]
         (incoming, prepared, packed_queue, vsr_queue, unpacked_queue, flow_queue, neural_queue,
-         interpolation_queue, encoded_queue) = queues
+         interpolation_prepared_queue, interpolation_queue, encoded_queue) = queues
         opened = asyncio.Event()
         max_png_bytes = setup["width"] * setup["height"] * 8 + 1024 * 1024
         budget = _FrameBudget(setup, multiplier)
@@ -952,6 +980,7 @@ async def enhancement_socket(websocket: WebSocket):
                 flow_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-flow")
             if combined and setup.get("enable_frame_interpolation", False) and setup["frame_count"] > 1:
                 interpolation_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-interpolation")
+                interpolation_prepare_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-interpolation-guide")
             stream = CombinedEnhancementSequence(setup, controller) if combined else EnhancementSequence(setup, controller)
             stream.timings = timing
             receiver = asyncio.create_task(receive_frames())
@@ -967,8 +996,10 @@ async def enhancement_socket(websocket: WebSocket):
                 getattr(stream, "prepare_flow", lambda value, index: value), flow_executor, wait_open=True))
             neural_worker = asyncio.create_task(stage_frames(flow_queue, flow_worker, neural_queue,
                 stream.run_neural, neural_executor))
-            interpolator = asyncio.create_task(stage_frames(neural_queue, neural_worker, interpolation_queue,
-                stream.run_interpolation, interpolation_executor))
+            interpolation_preparer = asyncio.create_task(stage_frames(neural_queue, neural_worker, interpolation_prepared_queue,
+                getattr(stream, "prepare_interpolation", lambda value, index: value), interpolation_prepare_executor, wait_open=True))
+            interpolator = asyncio.create_task(stage_frames(interpolation_prepared_queue, interpolation_preparer, interpolation_queue,
+                getattr(stream, "run_prepared_interpolation", stream.run_interpolation), interpolation_executor))
             encoder = asyncio.create_task(encode_frames())
             try:
                 with timing.measure("open"):
@@ -997,7 +1028,7 @@ async def enhancement_socket(websocket: WebSocket):
                     # Stop the whole pipeline before closing native owners; each
                     # stage retains its origin credit until its worker settles.
                     tasks = (receiver, decoder, packer, vsr_worker, unpacker, flow_worker,
-                             neural_worker, interpolator, encoder, sender)
+                             neural_worker, interpolation_preparer, interpolator, encoder, sender)
                     for task in tasks:
                         if task is not None and not task.done():
                             task.cancel()
@@ -1053,7 +1084,7 @@ async def enhancement_socket(websocket: WebSocket):
             receiver.cancel()
             with suppress(BaseException):
                 await receiver
-        for owner in (encode_executor, interpolation_executor, neural_executor, flow_executor, unpack_executor,
+        for owner in (encode_executor, interpolation_executor, interpolation_prepare_executor, neural_executor, flow_executor, unpack_executor,
                       vsr_executor, pack_executor, cpu_executor, executor):
             if owner is not None:
                 owner.shutdown(wait=True, cancel_futures=True)
