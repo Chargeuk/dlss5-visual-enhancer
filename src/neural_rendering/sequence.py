@@ -3,14 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import io
+import math
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 
 import anyio
 import numpy as np
 from PIL import Image
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from ..core import app_log
 from ..core.gpu_selection import resolve_runtime_ai_gpu
 from ..core.jobs import Cancelled, JobController, queued_socket_job
 from ..core.runtime import DLSSFrameSession, prepare_runtime, resolve_native_settings, resolve_upscaling_mode, verify_feature_18
@@ -31,6 +35,74 @@ NEURAL_PARAMETERS = {
     "nr_color_strength", "tone_preservation", "face_skin_protection",
     "grain_preservation", "shimmer_suppression",
 }
+
+
+
+class _SequenceTimings:
+    """Bounded wall-clock aggregates; no GPU synchronization or per-frame logging."""
+    def __init__(self):
+        self.started = time.perf_counter()
+        self.job = uuid.uuid4().hex[:10]
+        self.stages = {}
+        self.worker_timings = {}
+        self.received = self.processed = self.sent = 0
+        self.input_bytes = self.output_bytes = 0
+        self.expected_input = self.expected_output = 0
+        self.first_output = None
+        self.queue_started = None
+        self.queue_finished = False
+        self.status = "error"
+
+    @contextmanager
+    def measure(self, name):
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            duration = time.perf_counter() - started
+            count, total, maximum = self.stages.get(name, (0, 0.0, 0.0))
+            self.stages[name] = (count + 1, total + duration, max(maximum, duration))
+
+    def log(self, text):
+        # Logging must never interfere with job processing or resource release.
+        with suppress(Exception):
+            app_log.info("vts-sequence", f"id={self.job} {text}")
+
+    def snapshot_neural(self, neural):
+        with suppress(Exception):
+            timings = getattr(neural, "process_timings", None)
+            if not isinstance(timings, dict):
+                return
+            for key in ("evaluation_wait_seconds", "input_transfer_seconds", "output_transfer_seconds",
+                        "input_conversion_seconds", "output_conversion_seconds", "optical_flow_seconds",
+                        "stabilization_seconds"):
+                value = timings.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                    self.worker_timings[key] = float(value)
+
+    def summary(self):
+        self.log(f"end status={self.status} wall_s={time.perf_counter()-self.started:.3f} "
+                 f"received={self.received}/{self.expected_input} processed={self.processed} "
+                 f"sent={self.sent}/{self.expected_output} png_in_bytes={self.input_bytes} "
+                 f"png_out_bytes={self.output_bytes} first_output_s="
+                 f"{self.first_output if self.first_output is not None else 'none'}")
+        # The stage totals are cumulative wall times; stages can overlap with socket receiving.
+        for names in (("queue", "open", "input_wait", "cleanup"),
+                      ("png_decode", "input_prepare", "guides"),
+                      ("vsr_convert", "vsr_native", "neural_worker"),
+                      ("interpolation", "png_encode", "output_send")):
+            fields = []
+            for name in names:
+                count, total, maximum = self.stages.get(name, (0, 0.0, 0.0))
+                fields.append(f"{name}={total:.3f}/{count}/{maximum:.3f}")
+            self.log("stage_wall_s=total/count/max " + " ".join(fields))
+        if self.worker_timings:
+            aliases = (("evaluation_wait_seconds", "eval_wait"), ("input_transfer_seconds", "in_transfer"),
+                       ("output_transfer_seconds", "out_transfer"), ("input_conversion_seconds", "in_convert"),
+                       ("output_conversion_seconds", "out_convert"), ("optical_flow_seconds", "flow"),
+                       ("stabilization_seconds", "stabilize"))
+            fields = [f"{label}={self.worker_timings[key]:.3f}" for key, label in aliases if key in self.worker_timings]
+            self.log("neural_reported_s " + " ".join(fields))
 
 
 def validate_setup(value):
@@ -97,6 +169,7 @@ class EnhancementSequence:
         self.next_index = 0
         self.scene_cuts = 0
         self.stats = {}
+        self.timings = _SequenceTimings()
 
     def open(self):
         gpu_uuid = processing_gpu_settings()[0]
@@ -119,9 +192,13 @@ class EnhancementSequence:
             # Detect cuts from source frames, before model-created changes.
             self.guides = TemporalGuideGenerator(*self.reduced)
 
+    def encode(self, rgba):
+        with self.timings.measure("png_encode"):
+            return encode_frame(rgba, self.setup["channels"])
+
     def push(self, encoded, index):
         rgba, cut = self.push_pixels(encoded, index)
-        return encode_frame(rgba, self.setup["channels"]), cut
+        return self.encode(rgba), cut
 
     def push_pixels(self, encoded, index):
         if self.controller.cancel.is_set():
@@ -129,21 +206,36 @@ class EnhancementSequence:
         if index != self.next_index:
             raise ValueError("Input frames must arrive once, in sequence.")
         mode = "RGBA" if self.setup["channels"] == 4 else "RGB"
-        with Image.open(io.BytesIO(encoded)) as source:
-            if source.format != "PNG" or source.size != self.size or source.mode != mode:
-                raise ValueError("Expected an 8-bit PNG with the negotiated dimensions and channels.")
-            with source.convert("RGBA") as rgba_image:
-                if self.reduced != self.size:
-                    with rgba_image.resize(self.reduced, Image.Resampling.LANCZOS) as reduced:
-                        rgba = np.array(reduced, dtype=np.uint8)
-                else:
-                    rgba = np.array(rgba_image, dtype=np.uint8)
-        guide = self.guides.process(rgba) if self.guides is not None else None
+        with ExitStack() as stack:
+            with self.timings.measure("png_decode"):
+                source = stack.enter_context(Image.open(io.BytesIO(encoded)))
+                if source.format != "PNG" or source.size != self.size or source.mode != mode:
+                    raise ValueError("Expected an 8-bit PNG with the negotiated dimensions and channels.")
+                source.load()
+            with self.timings.measure("input_prepare"):
+                with source.convert("RGBA") as rgba_image:
+                    if self.reduced != self.size:
+                        with rgba_image.resize(self.reduced, Image.Resampling.LANCZOS) as reduced:
+                            rgba = np.array(reduced, dtype=np.uint8)
+                    else:
+                        rgba = np.array(rgba_image, dtype=np.uint8)
+        guide = None
+        if self.guides is not None:
+            with self.timings.measure("guides"):
+                guide = self.guides.process(rgba)
         if self.vsr is not None:
-            alpha = rgba[..., 3].copy() if self.setup["channels"] == 4 else None
-            rgba = worker_to_srgb(self.vsr.process_frame(srgb_to_worker(rgba)), *self.target, alpha)
+            with self.timings.measure("vsr_convert"):
+                alpha = rgba[..., 3].copy() if self.setup["channels"] == 4 else None
+                worker_input = srgb_to_worker(rgba)
+            with self.timings.measure("vsr_native"):
+                worker_output = self.vsr.process_frame(worker_input)
+            del worker_input
+            with self.timings.measure("vsr_convert"):
+                rgba = worker_to_srgb(worker_output, *self.target, alpha)
+            del worker_output
         if self.neural is not None:
-            rgba, _ = self.neural.process(index=index, rgba=rgba, reset=guide.reset, pts=index)
+            with self.timings.measure("neural_worker"):
+                rgba, _ = self.neural.process(index=index, rgba=rgba, reset=guide.reset, pts=index)
             if index == 0:
                 verify_feature_18(self.neural.bridge_logs, self.neural.structured_status())
         cut = bool(index and guide is not None and guide.reset)
@@ -156,6 +248,7 @@ class EnhancementSequence:
     def close(self, *, abort=False):
         try:
             if self.neural is not None:
+                self.timings.snapshot_neural(self.neural)
                 # Diagnostics must never prevent releasing native resources.
                 with suppress(Exception):
                     self.stats = {
@@ -202,7 +295,8 @@ class CombinedEnhancementSequence(EnhancementSequence):
         rgba, cut = self.push_pixels(encoded, index)
         frames = []
         if self.interpolation is not None:
-            generated, interpolation_cut = self.interpolation.push_rgba(rgba, index, force_reset=cut)
+            with self.timings.measure("interpolation"):
+                generated, interpolation_cut = self.interpolation.push_rgba(rgba, index, force_reset=cut)
             cut = cut or interpolation_cut
             for header, pixels in generated:
                 if header["type"] == "repeat":
@@ -230,12 +324,21 @@ async def enhancement_socket(websocket: WebSocket):
     controller = JobController()
     receiver = processing = stream = executor = None
     complete = False
+    timing = _SequenceTimings()
+    timing.log("start")
     try:
         setup = validate_setup(await asyncio.wait_for(websocket.receive_json(), IDLE_TIMEOUT))
         combined = setup["version"] == 2
         multiplier = setup.get("interpolation_multiplier", 2) if setup.get("enable_frame_interpolation", False) else 1
         output_count = (setup["frame_count"] - 1) * multiplier + 1
         timeout = setup.get("timeout_seconds", 600)
+        timing.expected_input, timing.expected_output = setup["frame_count"], output_count
+        reduced = (min(setup["width"], setup["target_width"]), min(setup["height"], setup["target_height"]))
+        timing.log(f"setup v={setup['version']} input={setup['width']}x{setup['height']} "
+                   f"output={setup['target_width']}x{setup['target_height']} channels={setup['channels']} "
+                   f"expected={setup['frame_count']}/{output_count} vsr={reduced != (setup['target_width'], setup['target_height'])} "
+                   f"vsr_quality={setup.get('vsr_quality', 4)} nr={setup.get('enable_neural_rendering', True)} "
+                   f"nr_passes={setup.get('parameters', {}).get('nr_passes', 1)} interp={multiplier}")
         incoming = asyncio.Queue(maxsize=1)
         max_png_bytes = setup["width"] * setup["height"] * 8 + 1024 * 1024
 
@@ -254,6 +357,8 @@ async def enhancement_socket(websocket: WebSocket):
                         if not chunk or len(chunk) > CHUNK_BYTES or len(data) + len(chunk) > size:
                             raise ValueError("Invalid PNG chunk length.")
                         data.extend(chunk)
+                        timing.input_bytes += len(chunk)
+                    timing.received += 1
                     await incoming.put((index, data))
                 if await asyncio.wait_for(websocket.receive_json(), timeout) != {"type": "end"}:
                     raise ValueError("Expected the end of the frame sequence.")
@@ -276,35 +381,49 @@ async def enhancement_socket(websocket: WebSocket):
         async def run(function, *args):
             return await asyncio.get_running_loop().run_in_executor(executor, function, *args)
 
+        timing.queue_started = time.perf_counter()
         async with queued_socket_job(websocket, controller, setup):
+            elapsed = time.perf_counter() - timing.queue_started
+            timing.stages["queue"] = (1, elapsed, elapsed)
+            timing.queue_finished = True
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal")
             stream = CombinedEnhancementSequence(setup, controller) if combined else EnhancementSequence(setup, controller)
+            stream.timings = timing
             receiver = asyncio.create_task(receive_frames())
             try:
-                processing = asyncio.create_task(run(stream.open))
-                await asyncio.shield(processing)
+                with timing.measure("open"):
+                    processing = asyncio.create_task(run(stream.open))
+                    await asyncio.shield(processing)
                 await websocket.send_json(dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
                     output_count=output_count, width=setup["target_width"], height=setup["target_height"],
                     channels=setup["channels"]))
                 output_index = 0
                 for index in range(setup["frame_count"]):
-                    actual_index, png = await next_input()
+                    with timing.measure("input_wait"):
+                        actual_index, png = await next_input()
                     processing = asyncio.create_task(run(stream.push_frames if combined else stream.push, png, actual_index))
                     frames, cut = await asyncio.shield(processing)
+                    timing.processed += 1
                     del png
                     if not combined:
                         frames = [frames]
                     for frame in frames:
                         if combined:
-                            processing = asyncio.create_task(run(encode_frame, frame, setup["channels"]))
+                            processing = asyncio.create_task(run(stream.encode, frame))
                             output = await asyncio.shield(processing)
                         else:
                             output = frame
-                        await asyncio.wait_for(websocket.send_json(dict(type="enhanced", index=output_index,
-                            bytes=len(output), scene_cut=cut)), timeout)
-                        for offset in range(0, len(output), CHUNK_BYTES):
-                            await asyncio.wait_for(websocket.send_bytes(output[offset:offset + CHUNK_BYTES]), timeout)
+                        with timing.measure("output_send"):
+                            await asyncio.wait_for(websocket.send_json(dict(type="enhanced", index=output_index,
+                                bytes=len(output), scene_cut=cut)), timeout)
+                            for offset in range(0, len(output), CHUNK_BYTES):
+                                chunk = output[offset:offset + CHUNK_BYTES]
+                                await asyncio.wait_for(websocket.send_bytes(chunk), timeout)
+                                timing.output_bytes += len(chunk)
                         output_index += 1
+                        timing.sent += 1
+                        if timing.first_output is None:
+                            timing.first_output = round(time.perf_counter() - timing.started, 3)
                         del output
                     del frame, frames, processing
                     processing = None
@@ -312,7 +431,8 @@ async def enhancement_socket(websocket: WebSocket):
                         await asyncio.wait_for(websocket.send_json(dict(type="frame_done", index=index)), timeout)
                 if output_index != output_count:
                     raise RuntimeError("Interpolation returned an incomplete output sequence.")
-                if await next_input() is not None:
+                end = await next_input()
+                if end is not None:
                     raise ValueError("Unexpected frames after the end of the sequence.")
                 complete = True
             finally:
@@ -325,9 +445,12 @@ async def enhancement_socket(websocket: WebSocket):
                     if processing is not None and not processing.done():
                         with suppress(Exception):
                             await asyncio.shield(processing)
-                    await run(lambda: stream.close(abort=not complete or controller.cancel.is_set()))
+                    with timing.measure("cleanup"):
+                        await run(lambda: stream.close(abort=not complete or controller.cancel.is_set()))
         await websocket.send_json(dict(type="done", stats=stream.stats))
+        timing.status = "complete"
     except (WebSocketDisconnect, asyncio.CancelledError):
+        timing.status = "cancelled"
         controller.stop()
     except Exception as exc:
         with suppress(Exception):
@@ -342,3 +465,7 @@ async def enhancement_socket(websocket: WebSocket):
             executor.shutdown(wait=True, cancel_futures=True)
         with suppress(Exception):
             await websocket.close()
+        if timing.queue_started is not None and not timing.queue_finished:
+            elapsed = time.perf_counter() - timing.queue_started
+            timing.stages["queue"] = (1, elapsed, elapsed)
+        timing.summary()

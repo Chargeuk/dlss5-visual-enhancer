@@ -132,6 +132,38 @@ class CombinedTests(unittest.TestCase):
             self.assertTrue(temporal.Neural.instances[-1].closed)
             self.assertTrue(all(s.closed for s in NativeInterpolation.instances))
 
+    def test_v2_diagnostics_count_generated_frames_and_encode(self):
+        app=Starlette(routes=[WebSocketRoute('/vts/enhance_sequence',sequence.enhancement_socket)])
+        setup=dict(self.setup,frame_count=2,interpolation_multiplier=2)
+        payload=temporal.png((20,20,20,180))
+        output_bytes=0
+        with patch.object(sequence.app_log,'info') as log:
+            with TestClient(app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                socket.send_json(setup); self.assertEqual(socket.receive_json()['output_count'],3)
+                for index in range(2):
+                    socket.send_json(dict(type='frame',index=index,bytes=len(payload)))
+                    socket.send_bytes(payload)
+                    for _ in range(1 if index==0 else 2):
+                        header=socket.receive_json()
+                        data=bytearray()
+                        while len(data)<header['bytes']: data.extend(socket.receive_bytes())
+                        output_bytes+=len(data)
+                    self.assertEqual(socket.receive_json(),dict(type='frame_done',index=index))
+                socket.send_json(dict(type='end'))
+                self.assertEqual(socket.receive_json()['type'],'done')
+        lines=[call.args[1] for call in log.call_args_list]
+        end=next(line for line in lines if 'end status=complete' in line)
+        self.assertIn('received=2/2 processed=2 sent=3/3',end)
+        self.assertIn(f'png_in_bytes={2*len(payload)}',end)
+        self.assertIn(f'png_out_bytes={output_bytes}',end)
+        stage=next(line for line in lines if 'png_encode=' in line)
+        self.assertRegex(stage, r'png_encode=[0-9.]+/3/[0-9.]+')
+        self.assertRegex(stage, r'output_send=[0-9.]+/3/[0-9.]+')
+        waits=next(line for line in lines if 'input_wait=' in line)
+        self.assertRegex(waits, r'input_wait=[0-9.]+/2/[0-9.]+')
+        self.assertTrue(any('input_prepare=' in line for line in lines))
+        self.assertTrue(all(len(line)<300 for line in lines))
+
     def test_combined_rgb_output_has_no_added_alpha_channel(self):
         stream=sequence.CombinedEnhancementSequence(dict(self.setup,channels=3,frame_count=2),JobController())
         stream.open()

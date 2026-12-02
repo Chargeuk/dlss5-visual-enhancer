@@ -85,6 +85,19 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(stream.stats['vsr_frames'],3)
         self.assertTrue(Neural.instances[0].closed and VSR.instances[0].closed)
 
+    def test_stage_timings_and_optional_neural_snapshot(self):
+        stream=module.EnhancementSequence(self.setup,JobController())
+        stream.open()
+        stream.neural.process_timings={'evaluation_wait_seconds':1.25, 'input_transfer_seconds':.5,
+                                       'optical_flow_seconds':.1, 'stabilization_seconds':.2}
+        stream.push(png((20,20,20,180)),0)
+        stream.close()
+        for name in ('png_decode','input_prepare','guides','vsr_convert','vsr_native','neural_worker','png_encode'):
+            self.assertGreater(stream.timings.stages[name][0],0)
+        self.assertEqual(stream.timings.worker_timings['evaluation_wait_seconds'],1.25)
+        self.assertEqual(stream.timings.worker_timings['optical_flow_seconds'],.1)
+        self.assertNotIn('input_conversion_seconds',stream.timings.worker_timings)
+
     def test_neural_only_skips_vsr_and_new_sequence_starts_fresh(self):
         for _ in range(2):
             setup=dict(self.setup,target_width=128,target_height=96,frame_count=1)
@@ -133,6 +146,36 @@ class SocketTests(unittest.TestCase):
     def send_frame(self,socket,index):
         socket.send_json(dict(type='frame',index=index,bytes=len(self.png)))
         socket.send_bytes(self.png[:10]); socket.send_bytes(self.png[10:])
+
+    def test_diagnostics_report_v1_bytes_counts_and_error_without_protocol_changes(self):
+        with patch.object(module.app_log,'info') as log:
+            with self.connect() as socket:
+                socket.send_json(self.setup); socket.receive_json()
+                for i in range(2):
+                    self.send_frame(socket,i); socket.receive_json(); socket.receive_bytes()
+                socket.send_json(dict(type='end'))
+                self.assertEqual(socket.receive_json()['type'],'done')
+        lines=[call.args[1] for call in log.call_args_list]
+        self.assertTrue(any('start' in line for line in lines))
+        end=next(line for line in lines if 'end status=complete' in line)
+        self.assertIn('received=2/2 processed=2 sent=2/2',end)
+        self.assertIn(f'png_in_bytes={2*len(self.png)}',end)
+        self.assertIn(f'png_out_bytes={2*len(self.png)}',end)
+        self.assertNotIn('first_output_s=none',end)
+        self.assertTrue(any('stage_wall_s=total/count/max' in line and 'input_wait=' in line for line in lines))
+        ids={line.split()[0] for line in lines}
+        self.assertEqual(len(ids),1)
+        self.assertTrue(all(len(line)<300 for line in lines))
+        FakeSequence.fail=True
+        with patch.object(module.app_log,'info') as log:
+            with self.connect() as socket:
+                socket.send_json(self.setup); socket.receive_json(); self.send_frame(socket,0)
+                self.assertEqual(socket.receive_json()['type'],'error')
+        lines=[call.args[1] for call in log.call_args_list]
+        end=next(line for line in lines if 'end status=error' in line)
+        self.assertIn('processed=0 sent=0/2',end)
+        self.assertIn('first_output_s=none',end)
+        self.assertTrue(FakeSequence.instances[-1].closed.is_set())
 
     def test_one_output_per_input_same_worker_and_reusable_slot(self):
         for _ in range(2):
