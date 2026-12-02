@@ -22,21 +22,37 @@ from ...neural_rendering.image.models import ImageConversionOptions, NO_SAVE
 from .models import IMAGE_EXTENSIONS, ImageUpscaleOptions, ImageUpscaleResult, output_size
 
 
+def _color_tables():
+    # Keep the original float32 operations and rounding exactly, once per byte.
+    values = np.arange(256, dtype=np.uint8).astype(np.float32) / 255
+    linear = np.where(values <= .04045, values / 12.92, ((values + .055) / 1.055) ** 2.4)
+    to_worker = np.rint(np.clip(linear, 0, 1) ** (1 / 2.2) * 255).astype(np.uint8)
+    linear = values ** 2.2
+    rgb = np.where(linear <= .0031308, linear * 12.92, 1.055 * linear ** (1 / 2.4) - .055)
+    to_srgb = np.rint(np.clip(rgb, 0, 1) * 255).astype(np.uint8)
+    return to_worker, to_srgb
+
+
+_SRGB_TO_WORKER, _WORKER_TO_SRGB = _color_tables()
+
+
 def srgb_to_worker(rgba):
     """The video pipeline uses BT.709 primaries with BT.470M (gamma 2.2) RGB."""
-    rgb = rgba[..., :3].astype(np.float32) / 255
-    linear = np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4)
     packed = np.empty_like(rgba)
-    packed[..., :3] = np.rint(np.clip(linear, 0, 1) ** (1 / 2.2) * 255).astype(np.uint8)
+    if rgba.dtype == np.uint8:
+        packed[..., :3] = _SRGB_TO_WORKER[rgba[..., :3]]
+    else:
+        # Preserve the original numerical behavior for non-byte callers.
+        rgb = rgba[..., :3].astype(np.float32) / 255
+        linear = np.where(rgb <= .04045, rgb / 12.92, ((rgb + .055) / 1.055) ** 2.4)
+        packed[..., :3] = np.rint(np.clip(linear, 0, 1) ** (1 / 2.2) * 255).astype(np.uint8)
     packed[..., 3] = 255
     return np.ascontiguousarray(packed)
 
 
 def worker_to_srgb(data, width, height, alpha):
     rgba = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 4).copy()
-    linear = (rgba[..., :3].astype(np.float32) / 255) ** 2.2
-    rgb = np.where(linear <= .0031308, linear * 12.92, 1.055 * linear ** (1 / 2.4) - .055)
-    rgba[..., :3] = np.rint(np.clip(rgb, 0, 1) * 255).astype(np.uint8)
+    rgba[..., :3] = _WORKER_TO_SRGB[rgba[..., :3]]
     if alpha is None:
         rgba[..., 3] = 255
     else:
