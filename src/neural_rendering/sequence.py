@@ -25,6 +25,7 @@ from ..settings.storage import processing_gpu_settings
 from ..upscale.image.processor import srgb_to_worker, worker_to_srgb
 from ..upscale.video.models import UpscaleOptions
 from ..upscale.video.native import RTXVideoSession, probe_capabilities
+from .direct_output import DirectOutput
 from .video.guides import TemporalGuideGenerator
 from .video.models import ConversionOptions
 from ..frame_interpolation.stream import InterpolationStream
@@ -93,10 +94,13 @@ class _SequenceTimings:
                  f"png_out_bytes={self.output_bytes} first_output_s="
                  f"{self.first_output if self.first_output is not None else 'none'}")
         # The stage totals are cumulative wall times; stages can overlap with socket receiving.
-        for names in (("queue", "open", "input_wait", "cleanup"),
-                      ("png_decode", "input_prepare", "guides"),
-                      ("vsr_convert", "vsr_native", "neural_worker"),
-                      ("interpolation", "png_encode", "output_send")):
+        groups = (("queue", "open", "input_wait", "cleanup"),
+                  ("png_decode", "input_prepare", "guides"),
+                  ("vsr_convert", "vsr_native", "neural_worker"),
+                  ("interpolation", "png_encode", "output_send"))
+        if 'direct_encode' in self.stages or 'direct_write' in self.stages:
+            groups += (("direct_encode", "direct_write"),)
+        for names in groups:
             fields = []
             for name in names:
                 count, total, maximum = self.stages.get(name, (0, 0.0, 0.0))
@@ -240,19 +244,23 @@ class _OriginCredit:
 
 
 def validate_setup(value):
-    if not isinstance(value, dict) or value.get("version") not in (1, 2):
-        raise ValueError("VTS temporal enhancement protocol version 1 or 2 is required.")
+    if not isinstance(value, dict) or value.get("version") not in (1, 2, 3):
+        raise ValueError("VTS temporal enhancement protocol version 1, 2 or 3 is required.")
     allowed = {"version", "width", "height", "target_width", "target_height", "frame_count",
                "channels", "enable_neural_rendering", "vsr_quality", "parameters", "timeout_seconds", "queue_status",
                "enable_frame_interpolation", "interpolation_multiplier"}
+    if value["version"] == 3:
+        allowed.add("direct_output")
+        if "direct_output" not in value:
+            raise ValueError("Protocol version 3 requires direct output settings.")
     if value.keys() - allowed:
         raise ValueError("Unknown sequence settings.")
     enabled = value.get("enable_frame_interpolation", False)
     if not isinstance(enabled, bool):
         raise ValueError("enable_frame_interpolation must be a boolean.")
     if enabled:
-        if value["version"] != 2:
-            raise ValueError("Combined interpolation requires protocol version 2.")
+        if value["version"] not in (2, 3):
+            raise ValueError("Combined interpolation requires protocol version 2 or 3.")
         multiplier = value.get("interpolation_multiplier", 2)
         if isinstance(multiplier, bool) or not isinstance(multiplier, int) or multiplier not in (2, 3, 4, 8):
             raise ValueError("Choose a 2x, 3x, 4x or 8x interpolation multiplier.")
@@ -560,16 +568,23 @@ async def enhancement_socket(websocket: WebSocket):
     queues = []
     queue_totals = _QueueTotals()
     failures = []
+    direct = None
     active_credit = None
     complete = False
     timing = _SequenceTimings()
     timing.log("start")
     try:
         setup = validate_setup(await asyncio.wait_for(websocket.receive_json(), IDLE_TIMEOUT))
-        combined = setup["version"] == 2
+        combined = setup["version"] in (2, 3)
         multiplier = setup.get("interpolation_multiplier", 2) if setup.get("enable_frame_interpolation", False) else 1
         output_count = (setup["frame_count"] - 1) * multiplier + 1
         timeout = setup.get("timeout_seconds", 600)
+        if setup["version"] == 3:
+            # All path checks and the two-way share probe precede queue admission.
+            direct = DirectOutput(setup["direct_output"], output_count, setup["channels"], timing)
+            await websocket.send_json(dict(type="direct_ready", version=3))
+            if await asyncio.wait_for(websocket.receive_json(), min(5, timeout)) != {"type": "direct_confirm"}:
+                raise ValueError("Expected direct output confirmation.")
         timing.expected_input, timing.expected_output = setup["frame_count"], output_count
         reduced = (min(setup["width"], setup["target_width"]), min(setup["height"], setup["target_height"]))
         timing.log(f"setup v={setup['version']} input={setup['width']}x{setup['height']} "
@@ -699,6 +714,7 @@ async def enhancement_socket(websocket: WebSocket):
             lease = None
             transferred = False
             work = None
+            written_index = 0
             try:
                 while True:
                     item = await next_item(interpolation_queue, interpolator, drain_ready=True)
@@ -716,8 +732,12 @@ async def enhancement_socket(websocket: WebSocket):
                         first = True
                         while frames:
                             frame = frames.popleft()
-                            work = asyncio.ensure_future(asyncio.get_running_loop().run_in_executor(encode_executor, stream.encode, frame))
+                            if direct is not None:
+                                work = asyncio.ensure_future(asyncio.get_running_loop().run_in_executor(encode_executor, direct.write, written_index, frame))
+                            else:
+                                work = asyncio.ensure_future(asyncio.get_running_loop().run_in_executor(encode_executor, stream.encode, frame))
                             output = await asyncio.shield(work)
+                            written_index += 1
                             del work, frame
                             work = None
                             last = not frames
@@ -762,20 +782,26 @@ async def enhancement_socket(websocket: WebSocket):
                     del item
                     if first:
                         timing.processed += 1
-                    with timing.measure("output_send"):
-                        await asyncio.wait_for(websocket.send_json(dict(type="enhanced", index=output_index,
-                            bytes=len(output), scene_cut=cut)), timeout)
-                        for offset in range(0, len(output), CHUNK_BYTES):
-                            chunk = output[offset:offset + CHUNK_BYTES]
-                            await asyncio.wait_for(websocket.send_bytes(chunk), timeout)
-                            timing.output_bytes += len(chunk)
+                    if direct is None:
+                        with timing.measure("output_send"):
+                            await asyncio.wait_for(websocket.send_json(dict(type="enhanced", index=output_index,
+                                bytes=len(output), scene_cut=cut)), timeout)
+                            for offset in range(0, len(output), CHUNK_BYTES):
+                                chunk = output[offset:offset + CHUNK_BYTES]
+                                await asyncio.wait_for(websocket.send_bytes(chunk), timeout)
+                                timing.output_bytes += len(chunk)
+                        del chunk
                     output_index += 1
                     timing.sent += 1
                     if timing.first_output is None:
                         timing.first_output = round(time.perf_counter() - timing.started, 3)
-                    del output, chunk
+                    del output
                     if last:
-                        if combined:
+                        if direct is not None:
+                            with timing.measure("output_send"):
+                                await asyncio.wait_for(websocket.send_json(dict(type="frame_done", index=actual_index,
+                                                                               written=output_index)), timeout)
+                        elif combined:
                             await asyncio.wait_for(websocket.send_json(dict(type="frame_done", index=actual_index)), timeout)
                         active_credit.release()
                     active_credit = None
@@ -830,9 +856,12 @@ async def enhancement_socket(websocket: WebSocket):
                     processing = asyncio.create_task(run(stream.open_after_neural, owner=interpolation_executor))
                     await asyncio.shield(processing)
                 opened.set()
-                await websocket.send_json(dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
+                ready = dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
                     output_count=output_count, width=setup["target_width"], height=setup["target_height"],
-                    channels=setup["channels"]))
+                    channels=setup["channels"])
+                if direct is not None:
+                    ready["direct_output"] = True
+                await websocket.send_json(ready)
                 sender = asyncio.create_task(send_frames())
                 await asyncio.shield(sender)
                 complete = True
@@ -877,7 +906,11 @@ async def enhancement_socket(websocket: WebSocket):
                             item = encoded_queue.get_nowait()
                             if item is not None:
                                 item[5].release()
-        await websocket.send_json(dict(type="done", stats=stream.stats))
+        done = dict(type="done", stats=stream.stats)
+        if direct is not None:
+            done["direct_output"] = dict(count=output_count, width=setup["target_width"], height=setup["target_height"],
+                                         channels=3 if direct.format == "jpg" else setup["channels"])
+        await websocket.send_json(done)
         timing.status = "complete"
     except (WebSocketDisconnect, asyncio.CancelledError):
         timing.status = "cancelled"
@@ -897,6 +930,9 @@ async def enhancement_socket(websocket: WebSocket):
                       vsr_executor, pack_executor, cpu_executor, executor):
             if owner is not None:
                 owner.shutdown(wait=True, cancel_futures=True)
+        if direct is not None:
+            timing.log(f"direct_output file_bytes={direct.bytes_written} success={timing.status == 'complete'}")
+            direct.close(success=timing.status == "complete")
         with suppress(Exception):
             await websocket.close()
         if timing.queue_started is not None and not timing.queue_finished:

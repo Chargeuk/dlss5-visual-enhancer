@@ -1,0 +1,264 @@
+import asyncio
+import io
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
+from starlette.applications import Starlette
+from starlette.routing import WebSocketRoute
+from starlette.testclient import TestClient
+
+import test_temporal_sequence as temporal
+from test_combined_sequence import NativeInterpolation
+from src.frame_interpolation import stream as interpolation
+from src.neural_rendering import direct_output, sequence
+
+
+class DirectSequenceTests(unittest.TestCase):
+    def setUp(self):
+        temporal.ProcessingTests.setUp(self)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / 'allowed'
+        self.root.mkdir()
+        roots = Path(self.temp.name) / 'roots.txt'
+        roots.write_text(str(self.root), encoding='utf-8')
+        patcher = patch.object(direct_output, 'DIRECT_ROOTS_PATH', roots)
+        patcher.start(); self.addCleanup(patcher.stop)
+        for name, value in [('DirectDLSSGSession', NativeInterpolation),
+                            ('probe_frame_interpolation_capabilities', lambda: SimpleNamespace(available=True))]:
+            patcher = patch.object(interpolation, name, value)
+            patcher.start(); self.addCleanup(patcher.stop)
+        self.app = Starlette(routes=[WebSocketRoute('/vts/enhance_sequence', sequence.enhancement_socket)])
+        self.token_number = 0
+
+    def stage(self):
+        self.token_number += 1
+        token = f'{self.token_number:032x}'
+        stage = self.root / ('vts-direct-' + token)
+        stage.mkdir()
+        (stage / '.vts-probe').write_bytes(token.encode('ascii'))
+        return stage, token
+
+    def setup_direct(self, stage, token, **overrides):
+        direct = dict(directory=str(stage), probe=token, prefix='mapped_list_000001', start_sequence=7,
+                      format='png', quality=95, compression_level=3, tail_indices=[0, 2])
+        direct.update(overrides)
+        return dict(version=3, width=128, height=96, target_width=128, target_height=96,
+                    frame_count=2, channels=4, enable_neural_rendering=False, parameters={},
+                    enable_frame_interpolation=True, interpolation_multiplier=2, direct_output=direct)
+
+    @staticmethod
+    def frame(socket, index, color):
+        payload = temporal.png((color, color, color, 180))
+        socket.send_json(dict(type='frame', index=index, bytes=len(payload)))
+        socket.send_bytes(payload)
+
+    def test_v3_formats_handshake_files_tails_and_acknowledgements(self):
+        for fmt, quality in [('png',95),('jpg',65),('webp',80),('webp',101)]:
+            with self.subTest(format=fmt, quality=quality):
+                stage, token = self.stage()
+                setup = self.setup_direct(stage, token, format=fmt, quality=quality)
+                saved=[]
+                original_save=Image.Image.save
+                def save(image, target, *args, **kwargs):
+                    requested=kwargs.get('format')
+                    if (requested == {'jpg':'JPEG','png':'PNG','webp':'WEBP'}[fmt]
+                            and (fmt != 'png' or kwargs.get('compress_level') == 3)):
+                        saved.append(dict(kwargs))
+                    return original_save(image,target,*args,**kwargs)
+                with patch.object(Image.Image,'save',new=save), TestClient(self.app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+                    socket.send_json(setup)
+                    self.assertEqual(socket.receive_json(), dict(type='direct_ready', version=3))
+                    self.assertEqual((stage / '.vts-reply').read_bytes(), token.encode('ascii'))
+                    socket.send_json(dict(type='direct_confirm'))
+                    ready = socket.receive_json()
+                    self.assertEqual((ready['type'],ready['version'],ready['direct_output'],ready['channels']),
+                                     ('ready',3,True,4))
+                    self.frame(socket,0,20)
+                    self.assertEqual(socket.receive_json(),dict(type='frame_done',index=0,written=1))
+                    self.assertTrue((stage / f'mapped_list_000001_000007.{fmt}').is_file())
+                    self.assertTrue((stage / '.vts-context-000000.png').is_file())
+                    self.frame(socket,1,36)
+                    self.assertEqual(socket.receive_json(),dict(type='frame_done',index=1,written=3))
+                    self.assertTrue((stage / f'mapped_list_000001_000009.{fmt}').is_file())
+                    self.assertTrue((stage / '.vts-context-000002.png').is_file())
+                    socket.send_json(dict(type='end'))
+                    done = socket.receive_json()
+                    self.assertEqual(done['type'],'done')
+                    self.assertEqual(done['direct_output'],dict(count=3,width=128,height=96,
+                                                                 channels=3 if fmt == 'jpg' else 4))
+                with Image.open(stage / '.vts-context-000002.png') as image:
+                    self.assertEqual(image.mode,'RGBA')
+                    self.assertEqual(image.getpixel((0,0)),(36,36,36,180))
+                with Image.open(stage / f'mapped_list_000001_000007.{fmt}') as image:
+                    self.assertEqual(image.mode,'RGB' if fmt == 'jpg' else 'RGBA')
+                self.assertEqual(len(list(stage.glob(f'mapped_list_000001_*.{fmt}'))),3)
+                self.assertEqual(len(saved),3)
+                if fmt == 'png':
+                    self.assertTrue(all(item['compress_level']==3 and item['optimize'] for item in saved))
+                elif fmt == 'jpg':
+                    self.assertTrue(all(item['quality']==quality and item['optimize'] for item in saved))
+                else:
+                    self.assertTrue(all(item['lossless']==(quality==101) and item['method']==3 and
+                                        item['quality']==(100 if quality==101 else quality) for item in saved))
+                self.assertFalse((stage / '.vts-context-000001.png').exists())
+
+    def test_disabled_interpolation_uses_v3_acknowledgements(self):
+        stage,token=self.stage()
+        setup=self.setup_direct(stage,token,tail_indices=[1])
+        setup['enable_frame_interpolation']=False
+        with TestClient(self.app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+            socket.send_json(setup); self.assertEqual(socket.receive_json()['type'],'direct_ready')
+            socket.send_json(dict(type='direct_confirm')); self.assertEqual(socket.receive_json()['output_count'],2)
+            for i in range(2):
+                self.frame(socket,i,20+i)
+                self.assertEqual(socket.receive_json(),dict(type='frame_done',index=i,written=i+1))
+            socket.send_json(dict(type='end'))
+            self.assertEqual(socket.receive_json()['direct_output']['count'],2)
+        self.assertTrue((stage / '.vts-context-000001.png').exists())
+
+    def test_rejects_unsafe_settings_before_queue_or_native_work(self):
+        bad_values = [dict(prefix='../x'),dict(prefix='x:stream'),dict(prefix='x.'),
+                      dict(tail_indices=[2,1]),dict(tail_indices=[0,0]),dict(tail_indices=[3]),
+                      dict(tail_indices=list(range(57))),dict(quality=0),dict(compression_level=10)]
+        for override in bad_values:
+            with self.subTest(override=override):
+                stage,token=self.stage()
+                with patch.object(sequence,'queued_socket_job',side_effect=AssertionError('queued too early')):
+                    with TestClient(self.app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                        socket.send_json(self.setup_direct(stage,token,**override))
+                        self.assertEqual(socket.receive_json()['type'],'error')
+                self.assertEqual([p.name for p in stage.iterdir()],['.vts-probe'])
+
+    def test_roots_marker_freshness_and_confirmation_fail_closed(self):
+        cases=('no_root','outside','oversize_probe','reply','payload','bad_confirm')
+        for case in cases:
+            with self.subTest(case=case):
+                stage,token=self.stage()
+                if case=='no_root': direct_output.DIRECT_ROOTS_PATH.write_text('',encoding='utf-8')
+                if case=='outside':
+                    external=Path(self.temp.name)/('vts-direct-'+token)
+                    external.mkdir(); (external/'.vts-probe').write_text(token,encoding='ascii')
+                    stage=external
+                if case=='oversize_probe': (stage/'.vts-probe').write_bytes(token.encode()+b'x')
+                if case=='reply': (stage/'.vts-reply').write_text('unowned')
+                if case=='payload': (stage/'unrelated').write_text('unowned')
+                with patch.object(sequence,'queued_socket_job',side_effect=AssertionError('queued too early')):
+                    with TestClient(self.app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                        socket.send_json(self.setup_direct(stage,token))
+                        first=socket.receive_json()
+                        if case=='bad_confirm':
+                            self.assertEqual(first,dict(type='direct_ready',version=3))
+                            (stage/'unrelated').write_text('unowned')
+                            socket.send_json(dict(type='direct_confirm',extra=True))
+                            self.assertEqual(socket.receive_json()['type'],'error')
+                        else:
+                            self.assertEqual(first['type'],'error')
+                self.assertTrue((stage/'.vts-probe').exists())
+                if case in ('reply','payload','bad_confirm'):
+                    name='.vts-reply' if case=='reply' else 'unrelated'
+                    self.assertEqual((stage/name).read_text(),'unowned')
+                if case=='bad_confirm': self.assertFalse((stage/'.vts-reply').exists())
+                if case=='no_root': direct_output.DIRECT_ROOTS_PATH.write_text(str(self.root),encoding='utf-8')
+
+    def test_confirmation_wait_is_bounded_to_five_seconds(self):
+        stage,token=self.stage()
+        seen=[]
+        original_wait=asyncio.wait_for
+        async def wait_for(awaitable,timeout):
+            seen.append(timeout)
+            return await original_wait(awaitable,timeout)
+        with patch.object(sequence.asyncio,'wait_for',new=wait_for):
+            with TestClient(self.app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                socket.send_json(self.setup_direct(stage,token)); socket.receive_json()
+                socket.send_json(dict(type='direct_confirm',extra=True))
+                self.assertEqual(socket.receive_json()['type'],'error')
+        self.assertIn(5,seen)
+        self.assertFalse((stage/'.vts-reply').exists())
+
+    def test_journal_is_bounded_in_memory_and_cannot_authorize_unowned_cleanup(self):
+        stage,token=self.stage()
+        writer=direct_output.DirectOutput(self.setup_direct(stage,token)['direct_output'],3,4,None)
+        unrelated=stage/'unrelated'; unrelated.write_text('keep')
+        info=unrelated.stat()
+        # A forged journal record cannot authorize deleting another file.
+        writer.journal.write(__import__('json').dumps(['unrelated',info.st_dev,info.st_ino])+'\t'+'0'*32+'\n')
+        self.assertFalse(hasattr(writer,'created'))
+        writer.close(success=False)
+        self.assertEqual(unrelated.read_text(),'keep')
+        self.assertFalse((stage/'.vts-reply').exists())
+
+    def test_journal_io_failure_still_releases_all_directory_handles(self):
+        class BrokenJournal:
+            def flush(self): raise OSError('disk full')
+            def close(self): raise OSError('close failed')
+        closed=[]
+        def closer(handle):
+            closed.append(handle)
+            if handle == 2: raise OSError('close failed')
+        writer=object.__new__(direct_output.DirectOutput)
+        writer.journal=BrokenJournal()
+        writer.handles=[(closer,1),(closer,2)]
+        writer.close(success=False)
+        self.assertEqual(closed,[2,1])
+        self.assertEqual(writer.handles,[])
+        self.assertIsNone(writer.journal)
+
+    def test_failure_and_disconnect_remove_only_created_files(self):
+        for disconnect in (False,True):
+            with self.subTest(disconnect=disconnect):
+                stage,token=self.stage()
+                with TestClient(self.app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                    socket.send_json(self.setup_direct(stage,token)); socket.receive_json()
+                    socket.send_json(dict(type='direct_confirm')); socket.receive_json()
+                    self.frame(socket,0,20)
+                    self.assertEqual(socket.receive_json(),dict(type='frame_done',index=0,written=1))
+                    (stage/'unrelated').write_text('keep')
+                    if not disconnect:
+                        socket.send_json(dict(type='frame',index=1,bytes=3)); socket.send_bytes(b'bad')
+                        self.assertEqual(socket.receive_json()['type'],'error')
+                self.assertEqual({p.name for p in stage.iterdir()},{'.vts-probe','unrelated'})
+                self.assertEqual((stage/'unrelated').read_text(),'keep')
+
+    def test_partial_write_failure_removes_only_owned_files(self):
+        stage,token=self.stage()
+        original_create=direct_output.DirectOutput._create
+        def fail_on_second(writer,filename):
+            if filename == 'mapped_list_000001_000008.png':
+                raise OSError('synthetic disk failure')
+            return original_create(writer,filename)
+        with patch.object(direct_output.DirectOutput,'_create',new=fail_on_second):
+            with TestClient(self.app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                socket.send_json(self.setup_direct(stage,token)); socket.receive_json()
+                socket.send_json(dict(type='direct_confirm')); socket.receive_json()
+                self.frame(socket,0,20)
+                self.assertEqual(socket.receive_json(),dict(type='frame_done',index=0,written=1))
+                (stage/'unrelated').write_text('keep')
+                self.frame(socket,1,36)
+                self.assertEqual(socket.receive_json()['type'],'error')
+        self.assertEqual({p.name for p in stage.iterdir()},{'.vts-probe','unrelated'})
+        self.assertEqual((stage/'unrelated').read_text(),'keep')
+
+    def test_directory_or_probe_symlink_is_rejected(self):
+        stage,token=self.stage()
+        marker=stage/'.vts-probe'; marker.unlink()
+        target=Path(self.temp.name)/'marker'; target.write_text(token,encoding='ascii')
+        try:
+            os.symlink(target,marker)
+        except (OSError,NotImplementedError):
+            self.skipTest('Creating a symlink is unavailable')
+        with patch.object(sequence,'queued_socket_job',side_effect=AssertionError('queued too early')):
+            with TestClient(self.app) as client,client.websocket_connect('/vts/enhance_sequence') as socket:
+                socket.send_json(self.setup_direct(stage,token))
+                self.assertEqual(socket.receive_json()['type'],'error')
+        self.assertEqual(target.read_text(),token)
+        self.assertFalse((stage/'.vts-reply').exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
