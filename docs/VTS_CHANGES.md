@@ -80,11 +80,26 @@ sRGB runtime change is included.
 
 ## Setup and verification
 
-Copy `bin/` from the upstream v8.0 portable release into the source checkout,
-then install `requirements-vts.txt` with its portable Python. Start with
+Copy `bin/` from the upstream v8.0 portable release into the source checkout;
+this release provides the compatible bridge and runtime baseline. To upgrade
+only the DLSS Neural Rendering DLL, download `Visual.Enhancer.v27.5.zip` from
+the [v27.5 release](https://github.com/Merserk/dlss5-visual-enhancer/releases/tag/v27.5),
+open PowerShell in the checkout, and run:
+
+```powershell
+& .\tools\update_dlssnr.ps1 -ArchivePath 'C:\path\to\Visual.Enhancer.v27.5.zip'
+```
+
+The updater verifies the archive member's SHA256 before replacing
+`bin/runtime/dlssnr/nvngx_dlssnr.dll`, and keeps the previous DLL in an adjacent
+backup. The upgraded DLL is v310.9.16.0. Do not replace the v8.0 bridge or other
+runtime files. You can also pass the extracted exact archive member with
+`-DllPath` instead of `-ArchivePath`.
+
+Then install `requirements-vts.txt` with the portable Python and start with
 `start.bat`. Port defaults to 7865; set `GRADIO_SERVER_NAME` to the server's LAN
 address for network use. Runtime binaries, local settings and outputs are not
-committed. Only the current upstream runtime is needed.
+committed; the DLL remains Git-ignored.
 
 Checks (use `bin/python-3.13.15-embed-amd64/python.exe`):
 
