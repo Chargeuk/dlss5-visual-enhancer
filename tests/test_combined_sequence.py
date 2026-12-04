@@ -49,6 +49,33 @@ class CombinedTests(unittest.TestCase):
         self.setup.update(version=2,target_width=128,target_height=96,
                           enable_frame_interpolation=True,interpolation_multiplier=2)
 
+    def test_late_resize_streams_interpolated_frames(self):
+        app = Starlette(routes=[WebSocketRoute('/vts/enhance_sequence', sequence.enhancement_socket)])
+        setup = dict(self.setup, target_width=64, target_height=64, frame_count=2,
+                     downscale_after_merserk=True)
+        with TestClient(app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+            socket.send_json(setup)
+            ready = socket.receive_json()
+            self.assertEqual((ready['width'], ready['height'], ready['downscale_after_merserk']), (64, 64, True))
+            for index in range(2):
+                data = temporal.png((20 + index * 16,)*3 + (180,))
+                socket.send_json(dict(type='frame', index=index, bytes=len(data)))
+                socket.send_bytes(data)
+                for output in range(1 if index == 0 else 2):
+                    header = socket.receive_json()
+                    self.assertEqual(header['type'], 'enhanced')
+                    payload = bytearray()
+                    while len(payload) < header['bytes']:
+                        payload.extend(socket.receive_bytes())
+                    with Image.open(io.BytesIO(payload)) as image:
+                        self.assertEqual((image.size, image.mode), ((64, 64), 'RGBA'))
+                self.assertEqual(socket.receive_json(), dict(type='frame_done', index=index))
+            socket.send_json(dict(type='end'))
+            self.assertEqual(socket.receive_json()['type'], 'done')
+        self.assertEqual(temporal.VSR.instances, [])
+        self.assertEqual((temporal.Neural.instances[-1].settings['input_width'],
+                          temporal.Neural.instances[-1].settings['input_height']), (128, 96))
+
     def test_all_multipliers_use_enhanced_originals_and_keep_neural_evaluation_count(self):
         for multiplier in (2,3,4,8):
             stream=sequence.CombinedEnhancementSequence(sequence.validate_setup(dict(self.setup,interpolation_multiplier=multiplier)),JobController())

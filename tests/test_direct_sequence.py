@@ -62,6 +62,28 @@ class DirectSequenceTests(unittest.TestCase):
         socket.send_json(dict(type='frame', index=index, bytes=len(payload)))
         socket.send_bytes(payload)
 
+    def test_late_resize_direct_jpeg_interpolated_output(self):
+        stage, token = self.stage()
+        setup = self.setup_direct(stage, token, format='jpg', tail_indices=[0, 2])
+        setup.update(target_width=64, target_height=64, downscale_after_merserk=True)
+        with TestClient(self.app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+            socket.send_json(setup)
+            self.assertEqual(socket.receive_json()['type'], 'direct_ready')
+            socket.send_json(dict(type='direct_confirm'))
+            ready = socket.receive_json()
+            self.assertEqual((ready['width'], ready['height'], ready['downscale_after_merserk']), (64, 64, True))
+            for index in range(2):
+                self.frame(socket, index, 20 + 16 * index)
+                self.assertEqual(socket.receive_json(), dict(type='frame_done', index=index, written=1 if index == 0 else 3))
+            socket.send_json(dict(type='end'))
+            self.assertEqual(socket.receive_json()['direct_output']['width'], 64)
+        for output in range(7, 10):
+            with Image.open(stage / f'mapped_list_000001_{output:06d}.jpg') as image:
+                self.assertEqual((image.size, image.mode), ((64, 64), 'RGB'))
+        with Image.open(stage / '.vts-context-000002.png') as image:
+            self.assertEqual((image.size, image.mode), ((64, 64), 'RGBA'))
+        self.assertEqual(temporal.VSR.instances, [])
+
     def test_v3_formats_handshake_files_tails_and_acknowledgements(self):
         for fmt, quality in [('png',95),('jpg',65),('webp',80),('webp',101)]:
             with self.subTest(format=fmt, quality=quality):

@@ -69,6 +69,72 @@ class ProcessingTests(unittest.TestCase):
                            ('probe_capabilities',lambda *a,**k:None),('verify_feature_18',lambda *a:None)]:
             patcher=patch.object(module,name,value); patcher.start(); self.addCleanup(patcher.stop)
 
+    def test_late_resize_geometry_validation_and_budget(self):
+        base = dict(self.setup, width=128, height=216, target_width=192, target_height=108,
+                    downscale_after_merserk=True)
+        for crop, expected in [('disabled', (192, 216)), ('center', (192, 324))]:
+            setup = module.validate_setup(dict(base, downscale_crop=crop))
+            self.assertEqual(module._processing_size(setup), expected)
+            subject = module.EnhancementSequence(setup, JobController())
+            self.assertEqual(subject.target, expected)
+            self.assertGreaterEqual(module._FrameBudget(setup, 1).per_frame_bytes,
+                                    module._FrameBudget(dict(setup, downscale_after_merserk=False), 1).per_frame_bytes)
+        for changes in (dict(downscale_after_merserk='yes'), dict(downscale_crop='bad'),
+                        dict(target_width=192, target_height=216)):
+            with self.assertRaises(ValueError):
+                module.validate_setup(dict(base, **changes))
+        # A valid input and final size can nevertheless produce an oversized cover.
+        with self.assertRaises(ValueError):
+            module.validate_setup(dict(base, width=1, height=16384, target_width=16384, target_height=1,
+                                       downscale_crop='center', enable_neural_rendering=False, parameters={}))
+
+    def test_center_resize_preserves_full_same_aspect_and_crops_before_scaling(self):
+        for source_size, target_size, box in [((128, 96), (64, 48), (0, 0, 128, 96)),
+                                               ((128, 96), (64, 36), (0, 12, 128, 84))]:
+            with self.subTest(source=source_size, target=target_size):
+                setup = dict(self.setup, width=source_size[0], height=source_size[1],
+                             target_width=target_size[0], target_height=target_size[1],
+                             downscale_after_merserk=True, downscale_crop='center')
+                subject = module.EnhancementSequence(setup, JobController())
+                y, x = np.indices((source_size[1], source_size[0]))
+                source = np.stack((x, y, x + y, np.full_like(x, 180)), axis=-1).astype(np.uint8)
+                actual, cut = subject.final_resize((source, False), 0)
+                with Image.fromarray(source) as image, image.crop(box) as crop:
+                    with crop.resize(target_size, Image.Resampling.LANCZOS) as expected:
+                        reference = np.asarray(expected)
+                        if box == (0, 0, *source_size):
+                            np.testing.assert_array_equal(actual, reference)
+                        else:
+                            # PIL fit and crop-then-resize can round filter weights one level apart.
+                            error = np.abs(actual.astype(np.int16) - reference.astype(np.int16))
+                            self.assertLessEqual(int(error.max()), 1)
+                self.assertFalse(cut)
+
+    def test_late_resize_protocol_one_websocket_preserves_alpha(self):
+        app = Starlette(routes=[WebSocketRoute('/vts/enhance_sequence', module.enhancement_socket)])
+        for crop, processing in [('disabled', (192, 216)), ('center', (192, 324))]:
+            with self.subTest(crop=crop), TestClient(app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+                setup = dict(self.setup, width=128, height=216, target_width=192, target_height=108,
+                             frame_count=1, downscale_after_merserk=True, downscale_crop=crop)
+                socket.send_json(setup)
+                ready = socket.receive_json()
+                self.assertEqual((ready['type'], ready['width'], ready['height'], ready['downscale_after_merserk']),
+                                 ('ready', 192, 108, True))
+                data = png((20, 30, 40, 180), size=(128, 216))
+                socket.send_json(dict(type='frame', index=0, bytes=len(data)))
+                socket.send_bytes(data)
+                header = socket.receive_json()
+                self.assertEqual((header['type'], header['index']), ('enhanced', 0))
+                payload = bytearray()
+                while len(payload) < header['bytes']:
+                    payload.extend(socket.receive_bytes())
+                with Image.open(io.BytesIO(payload)) as image:
+                    self.assertEqual((image.size, image.mode, image.getpixel((0, 0))[3]), ((192, 108), 'RGBA', 180))
+                socket.send_json(dict(type='end'))
+                self.assertEqual(socket.receive_json()['type'], 'done')
+                self.assertEqual(VSR.instances[-1].target, processing)
+                self.assertEqual((Neural.instances[-1].settings['input_width'], Neural.instances[-1].settings['input_height']), processing)
+
     def test_persistent_sessions_history_cuts_passes_and_alpha(self):
         stream=module.EnhancementSequence(module.validate_setup(self.setup),JobController())
         stream.open()

@@ -14,7 +14,7 @@ from contextlib import ExitStack, contextmanager, suppress
 import anyio
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..core import app_log
@@ -108,7 +108,7 @@ class _SequenceTimings:
                   ("vsr_convert", "vsr_native", "neural_worker"),
                   ("vsr_output_lut", "vsr_output_numpy"),
                   ("interpolation", "interpolation_guide_prepare", "interpolation_native_round_trip",
-                   "interpolation_output_assembly", "png_encode", "output_send"),
+                   "interpolation_output_assembly", "final_resize", "png_encode", "output_send"),
                   ("neural_prepare", "neural_evaluate", "neural_finish"),
                   ("interpolation_motion_grayscale", "interpolation_motion_scene_check"),
                   ("interpolation_motion_estimate", "interpolation_motion_resize"),
@@ -163,7 +163,10 @@ class _FrameBudget:
 
     def __init__(self, setup, multiplier):
         input_pixels = setup["width"] * setup["height"]
+        processing = _processing_size(setup)
         output_pixels = setup["target_width"] * setup["target_height"]
+        if setup.get("downscale_after_merserk", False):
+            output_pixels = max(setup["width"], setup["target_width"], processing[0]) * max(setup["height"], setup["target_height"], processing[1])
         grid = 8 if multiplier == 3 else multiplier
         levels = (grid.bit_length() - 1) if multiplier > 1 else 0
         max_png = input_pixels * 8 + 1024 * 1024
@@ -290,12 +293,28 @@ class _OriginCredit:
             self.budget.release()
 
 
+def _processing_size(setup):
+    source = (setup["width"], setup["height"])
+    target = (setup["target_width"], setup["target_height"])
+    if not setup.get("downscale_after_merserk", False):
+        return target
+    if setup.get("downscale_crop", "disabled") == "disabled":
+        return tuple(max(a, b) for a, b in zip(source, target))
+    # Integer arithmetic keeps the cover size conservative without float rounding.
+    numerator, denominator = 1, 1
+    for n, d in ((target[0], source[0]), (target[1], source[1])):
+        if n * denominator > numerator * d:
+            numerator, denominator = n, d
+    return tuple((side * numerator + denominator - 1) // denominator for side in source)
+
+
 def validate_setup(value):
     if not isinstance(value, dict) or value.get("version") not in (1, 2, 3):
         raise ValueError("VTS temporal enhancement protocol version 1, 2 or 3 is required.")
     allowed = {"version", "width", "height", "target_width", "target_height", "frame_count",
                "channels", "enable_neural_rendering", "vsr_quality", "parameters", "timeout_seconds", "queue_status",
-               "enable_frame_interpolation", "interpolation_multiplier", "gpu_stabilization", "gpu_interpolation_motion", "frame_limit"}
+               "enable_frame_interpolation", "interpolation_multiplier", "gpu_stabilization", "gpu_interpolation_motion", "frame_limit",
+               "downscale_after_merserk", "downscale_crop"}
     if value["version"] == 3:
         allowed.add("direct_output")
         if "direct_output" not in value:
@@ -327,6 +346,16 @@ def validate_setup(value):
     for names in (("width", "height"), ("target_width", "target_height")):
         if value[names[0]] * value[names[1]] > 100_000_000:
             raise ValueError("Frames must not exceed 100 megapixels.")
+    late_resize = value.get("downscale_after_merserk", False)
+    if not isinstance(late_resize, bool):
+        raise ValueError("downscale_after_merserk must be a boolean.")
+    if value.get("downscale_crop", "disabled") not in ("disabled", "center"):
+        raise ValueError("downscale_crop must be disabled or center.")
+    if late_resize and not (value["target_width"] < value["width"] or value["target_height"] < value["height"]):
+        raise ValueError("Final resizing requires at least one shrinking dimension.")
+    processing = _processing_size(value)
+    if max(processing) > 16384 or processing[0] * processing[1] > 100_000_000:
+        raise ValueError("Processing frames exceed the size limit.")
     count = value.get("frame_count")
     if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 0xFFFFFFFF:
         raise ValueError("frame_count must be a positive uint32.")
@@ -344,7 +373,7 @@ def validate_setup(value):
     if not isinstance(params, dict) or params.keys() - NEURAL_PARAMETERS:
         raise ValueError("Unknown neural controls; outer iterations and HDR are not supported.")
     if value.get("enable_neural_rendering", True):
-        sizes = (value["target_width"], value["target_height"])
+        sizes = processing
         if min(sizes) < 64 or max(sizes) > 7680 or min(sizes) > 4320:
             raise ValueError("Neural output must be at least 64 per side and fit within 7680 by 4320 (either orientation).")
         resolve_native_settings(ConversionOptions(**params))
@@ -359,7 +388,8 @@ class EnhancementSequence:
     def __init__(self, setup, controller):
         self.setup, self.controller = setup, controller
         self.size = (setup["width"], setup["height"])
-        self.target = (setup["target_width"], setup["target_height"])
+        self.target = _processing_size(setup)
+        self.final_target = (setup["target_width"], setup["target_height"])
         self.reduced = tuple(min(a, b) for a, b in zip(self.size, self.target))
         self.neural = self.vsr = self.guides = None
         self.next_index = 0
@@ -588,6 +618,29 @@ class EnhancementSequence:
 
     def run_prepared_interpolation(self, value, index):
         return self.run_interpolation(value, index)
+
+    def final_resize(self, value, index):
+        if self.controller.cancel.is_set():
+            raise Cancelled("Sequence stopped.")
+        frames, cut = value
+        combined = self.setup["version"] in (2, 3)
+        if not combined:
+            frames = [frames]
+        resized = []
+        for frame in frames:
+            if self.controller.cancel.is_set():
+                raise Cancelled("Sequence stopped.")
+            with self.timings.measure("final_resize"):
+                with Image.fromarray(frame) as image:
+                    if self.setup.get("downscale_crop", "disabled") == "center":
+                        # Crop the largest centered region at the final aspect ratio before resizing.
+                        with ImageOps.fit(image, self.final_target, method=Image.Resampling.LANCZOS,
+                                          centering=(0.5, 0.5)) as result:
+                            resized.append(np.array(result, dtype=np.uint8))
+                    else:
+                        with image.resize(self.final_target, Image.Resampling.LANCZOS) as result:
+                            resized.append(np.array(result, dtype=np.uint8))
+        return (resized if combined else resized[0]), cut
 
     def push_neural(self, value, index):
         rgba, cut = value
@@ -870,12 +923,18 @@ async def enhancement_socket(websocket: WebSocket):
             if await asyncio.wait_for(websocket.receive_json(), min(5, timeout)) != {"type": "direct_confirm"}:
                 raise ValueError("Expected direct output confirmation.")
         timing.expected_input, timing.expected_output = setup["frame_count"], output_count
-        reduced = (min(setup["width"], setup["target_width"]), min(setup["height"], setup["target_height"]))
+        processing_size = _processing_size(setup)
+        reduced = (min(setup["width"], processing_size[0]), min(setup["height"], processing_size[1]))
         timing.log(f"setup v={setup['version']} input={setup['width']}x{setup['height']} "
                    f"output={setup['target_width']}x{setup['target_height']} channels={setup['channels']} "
-                   f"expected={setup['frame_count']}/{output_count} vsr={reduced != (setup['target_width'], setup['target_height'])} "
+                   f"expected={setup['frame_count']}/{output_count} vsr={reduced != processing_size} "
                    f"vsr_quality={setup.get('vsr_quality', 4)} nr={setup.get('enable_neural_rendering', True)} "
                    f"nr_passes={setup.get('parameters', {}).get('nr_passes', 1)} interp={multiplier}")
+        if setup.get("downscale_after_merserk", False):
+            timing.log(f"final_resize_geometry source={setup['width']}x{setup['height']} "
+                       f"processing={processing_size[0]}x{processing_size[1]} "
+                       f"final={setup['target_width']}x{setup['target_height']} "
+                       f"crop={setup.get('downscale_crop', 'disabled')}")
         use_interpolation = combined and setup.get("enable_frame_interpolation", False) and setup["frame_count"] > 1
         use_split_neural = setup.get("enable_neural_rendering", True) and DLSSFrameSession is RemoteFrameSession
         names = ["receive", "decode", "pack", "vsr", "unpack", "flow"]
@@ -884,7 +943,10 @@ async def enhancement_socket(websocket: WebSocket):
         names.append("neural")
         if use_interpolation:
             names.extend(("motion_prepare", "motion_estimate", "motion_finish", "generation"))
-        names.extend(("interpolation", "encode"))
+        names.append("interpolation")
+        if setup.get("downscale_after_merserk", False):
+            names.append("final_resize")
+        names.append("encode")
         queues = [_MeasuredQueue(name, queue_totals) for name in names]
         by_name = {queue.name: queue for queue in queues}
         incoming, prepared = by_name["receive"], by_name["decode"]
@@ -1289,7 +1351,7 @@ async def enhancement_socket(websocket: WebSocket):
             encode_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-encode")
             if direct is not None and direct.format == "jpg":
                 jpeg_executor = ThreadPoolExecutor(max_workers=_DIRECT_JPEG_WORKERS, thread_name_prefix="vts-jpeg-prepare")
-            use_vsr = reduced != (setup["target_width"], setup["target_height"])
+            use_vsr = reduced != processing_size
             if use_vsr or setup.get("enable_neural_rendering", True):
                 pack_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-pack")
             if use_vsr:
@@ -1359,11 +1421,20 @@ async def enhancement_socket(websocket: WebSocket):
                     interpolator = asyncio.create_task(stage_frames(neural_queue, neural_worker, interpolation_queue,
                         stream.run_interpolation, interpolation_executor))
                     pipeline_tasks.append(interpolator)
+                if setup.get("downscale_after_merserk", False):
+                    resize_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-final-resize")
+                    extra_executors.append(resize_executor)
+                    resizer = asyncio.create_task(stage_frames(interpolation_queue, interpolator, by_name["final_resize"],
+                        stream.final_resize, resize_executor))
+                    pipeline_tasks.append(resizer)
+                    interpolation_queue, interpolator = by_name["final_resize"], resizer
                 encoder = asyncio.create_task(encode_jpeg_frames() if jpeg_executor is not None else encode_frames())
                 pipeline_tasks.append(encoder)
                 ready = dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
                     output_count=output_count, width=setup["target_width"], height=setup["target_height"],
                     channels=setup["channels"])
+                if setup.get("downscale_after_merserk", False):
+                    ready["downscale_after_merserk"] = True
                 if "frame_limit" in setup:
                     ready["frame_limit"] = setup["frame_limit"]
                 ready.update(wire_stabilization())
