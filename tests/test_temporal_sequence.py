@@ -69,6 +69,83 @@ class ProcessingTests(unittest.TestCase):
                            ('probe_capabilities',lambda *a,**k:None),('verify_feature_18',lambda *a:None)]:
             patcher=patch.object(module,name,value); patcher.start(); self.addCleanup(patcher.stop)
 
+    def test_raw_pixels_match_png_for_rgb_rgba_and_resize(self):
+        rng = np.random.default_rng(123)
+        for channels in (3, 4):
+            for target in ((128, 96), (64, 64)):
+                with self.subTest(channels=channels, target=target):
+                    pixels = rng.integers(0, 256, (96, 128, channels), dtype=np.uint8)
+                    setup = dict(self.setup, channels=channels, target_width=target[0], target_height=target[1])
+                    stream = module.EnhancementSequence(setup, JobController())
+                    with Image.fromarray(pixels) as image, io.BytesIO() as output:
+                        image.save(output, format='PNG')
+                        png_pixels = stream.decode_prepare(output.getvalue())
+                    with patch.object(module.Image, 'open', side_effect=AssertionError('PNG decode used')):
+                        raw_pixels = stream.raw_prepare(pixels.tobytes())
+                    np.testing.assert_array_equal(raw_pixels, png_pixels)
+                    with self.assertRaisesRegex(ValueError, 'raw payload'):
+                        stream.raw_prepare(pixels.tobytes()[:-1])
+
+    def test_input_format_validation(self):
+        self.assertNotIn('input_format', module.validate_setup(self.setup))
+        for name in ('png', 'raw'):
+            self.assertEqual(module.validate_setup(dict(self.setup, input_format=name))['input_format'], name)
+        for bad in ('RAW', '', None, 1, []):
+            with self.subTest(value=bad), self.assertRaisesRegex(ValueError, 'input_format'):
+                module.validate_setup(dict(self.setup, input_format=bad))
+        with self.assertRaisesRegex(ValueError, 'channels'):
+            module.validate_setup(dict(self.setup, input_format='raw', channels=3.0))
+
+    def test_raw_socket_order_credits_and_decoder_bypass(self):
+        class ObservedBudget(module._FrameBudget):
+            instances = []
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.instances.append(self)
+        app = Starlette(routes=[WebSocketRoute('/vts/enhance_sequence', module.enhancement_socket)])
+        setup = dict(self.setup, input_format='raw', target_width=128, target_height=96,
+                     frame_count=3, frame_limit=1, enable_neural_rendering=False, parameters={})
+        payloads = []
+        with patch.object(module, '_FrameBudget', ObservedBudget), \
+             patch.object(module.EnhancementSequence, 'decode_prepare', side_effect=AssertionError('PNG decode used')), \
+             patch.object(module.app_log, 'info') as log, TestClient(app) as client, \
+             client.websocket_connect('/vts/enhance_sequence') as socket:
+            socket.send_json(setup)
+            ready = socket.receive_json()
+            self.assertEqual((ready['input_format'], ready['frame_limit']), ('raw', 1))
+            for index in range(3):
+                data = bytes([index * 50, 60, 70, 180]) * (128 * 96)
+                socket.send_json(dict(type='frame', index=index, bytes=len(data)))
+                socket.send_bytes(data[:100]); socket.send_bytes(data[100:])
+                header = socket.receive_json()
+                self.assertEqual((header['type'], header['index']), ('enhanced', index))
+                payload = bytearray()
+                while len(payload) < header['bytes']:
+                    payload.extend(socket.receive_bytes())
+                payloads.append(bytes(payload))
+            socket.send_json(dict(type='end'))
+            self.assertEqual(socket.receive_json()['type'], 'done')
+        self.assertEqual(ObservedBudget.instances[-1].frames, 0)
+        self.assertLessEqual(ObservedBudget.instances[-1].peak_frames, 1)
+        lines = [call.args[1] for call in log.call_args_list]
+        self.assertTrue(any('raw_in_bytes=147456' in line for line in lines))
+        self.assertTrue(any('raw_prepare=' in line for line in lines))
+        for index, payload in enumerate(payloads):
+            with Image.open(io.BytesIO(payload)) as result:
+                self.assertEqual(result.getpixel((0, 0)), (index * 50, 60, 70, 180))
+
+    def test_raw_socket_rejects_wrong_length_before_payload(self):
+        app = Starlette(routes=[WebSocketRoute('/vts/enhance_sequence', module.enhancement_socket)])
+        setup = dict(self.setup, input_format='raw', target_width=128, target_height=96,
+                     frame_count=1, enable_neural_rendering=False, parameters={})
+        with TestClient(app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+            socket.send_json(setup)
+            self.assertEqual(socket.receive_json()['input_format'], 'raw')
+            socket.send_json(dict(type='frame', index=0, bytes=128 * 96 * 4 - 1))
+            error = socket.receive_json()
+            self.assertEqual(error['type'], 'error')
+            self.assertIn('RAW payload length', error['message'])
+
     def test_late_resize_geometry_validation_and_budget(self):
         base = dict(self.setup, width=128, height=216, target_width=192, target_height=108,
                     downscale_after_merserk=True)

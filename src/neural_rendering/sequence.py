@@ -58,6 +58,7 @@ class _SequenceTimings:
         self.worker_timings = {}
         self.received = self.processed = self.sent = 0
         self.input_bytes = self.output_bytes = 0
+        self.input_format = "png"
         self.expected_input = self.expected_output = 0
         self.first_output = None
         self.queue_started = None
@@ -101,12 +102,12 @@ class _SequenceTimings:
     def summary(self):
         self.log(f"end status={self.status} wall_s={time.perf_counter()-self.started:.3f} "
                  f"received={self.received}/{self.expected_input} processed={self.processed} "
-                 f"sent={self.sent}/{self.expected_output} png_in_bytes={self.input_bytes} "
+                 f"sent={self.sent}/{self.expected_output} {self.input_format}_in_bytes={self.input_bytes} "
                  f"png_out_bytes={self.output_bytes} first_output_s="
                  f"{self.first_output if self.first_output is not None else 'none'}")
         # The stage totals are cumulative wall times; stages can overlap with socket receiving.
         groups = (("queue", "open", "input_wait", "cleanup"),
-                  ("png_decode", "input_prepare", "guides", "host_grayscale", "host_flow"),
+                  ("png_decode", "raw_prepare", "input_prepare", "guides", "host_grayscale", "host_flow"),
                   ("vsr_convert", "vsr_native", "neural_worker"),
                   ("vsr_output_lut", "vsr_output_numpy"),
                   ("interpolation", "interpolation_guide_prepare", "interpolation_native_round_trip",
@@ -316,13 +317,15 @@ def validate_setup(value):
     allowed = {"version", "width", "height", "target_width", "target_height", "frame_count",
                "channels", "enable_neural_rendering", "vsr_quality", "parameters", "timeout_seconds", "queue_status",
                "enable_frame_interpolation", "interpolation_multiplier", "gpu_stabilization", "gpu_interpolation_motion", "frame_limit",
-               "downscale_after_merserk", "downscale_crop"}
+               "downscale_after_merserk", "downscale_crop", "input_format"}
     if value["version"] == 3:
         allowed.add("direct_output")
         if "direct_output" not in value:
             raise ValueError("Protocol version 3 requires direct output settings.")
     if value.keys() - allowed:
         raise ValueError("Unknown sequence settings.")
+    if value.get("input_format", "png") not in ("png", "raw"):
+        raise ValueError("input_format must be png or raw.")
     frame_limit = value.get("frame_limit", _FrameBudget.DEFAULT_FRAME_LIMIT)
     if isinstance(frame_limit, bool) or not isinstance(frame_limit, int) or frame_limit < 0:
         raise ValueError("frame_limit must be a nonnegative integer.")
@@ -361,7 +364,8 @@ def validate_setup(value):
     count = value.get("frame_count")
     if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= 0xFFFFFFFF:
         raise ValueError("frame_count must be a positive uint32.")
-    if value.get("channels") not in (3, 4):
+    if (value.get("channels") not in (3, 4) or
+            (value.get("input_format") == "raw" and type(value.get("channels")) is not int)):
         raise ValueError("Frames must have 3 RGB or 4 RGBA channels.")
     if not isinstance(value.get("enable_neural_rendering", True), bool):
         raise ValueError("enable_neural_rendering must be a boolean.")
@@ -498,7 +502,8 @@ class EnhancementSequence:
             raise Cancelled("Sequence stopped.")
         if index != self.next_index:
             raise ValueError("Input frames must arrive once, in sequence.")
-        return self.push_pixels_prepared(self.decode_prepare(encoded), index)
+        prepare = self.raw_prepare if self.setup.get("input_format", "png") == "raw" else self.decode_prepare
+        return self.push_pixels_prepared(prepare(encoded), index)
 
     def decode_prepare(self, encoded):
         """Decode without changing temporal state; ordered handoff happens separately."""
@@ -519,6 +524,22 @@ class EnhancementSequence:
                     else:
                         rgba = np.array(rgba_image, dtype=np.uint8)
         return rgba
+
+    def raw_prepare(self, data):
+        """Prepare negotiated raw pixels without invoking the PNG decoder."""
+        if self.controller.cancel.is_set():
+            raise Cancelled("Sequence stopped.")
+        channels = self.setup["channels"]
+        if len(data) != self.size[0] * self.size[1] * channels:
+            raise ValueError("Invalid raw payload length.")
+        with self.timings.measure("raw_prepare"):
+            pixels = np.frombuffer(data, dtype=np.uint8).reshape(self.size[1], self.size[0], channels)
+            with Image.fromarray(pixels, "RGBA" if channels == 4 else "RGB") as source:
+                with source.convert("RGBA") as rgba_image:
+                    if self.reduced != self.size:
+                        with rgba_image.resize(self.reduced, Image.Resampling.LANCZOS) as reduced:
+                            return np.array(reduced, dtype=np.uint8)
+                    return np.array(rgba_image, dtype=np.uint8)
 
     def pack_prepared(self, rgba, index):
         """Advance ordered source guides and prepare VSR input on the CPU."""
@@ -914,6 +935,8 @@ async def enhancement_socket(websocket: WebSocket):
     timing.log("start")
     try:
         setup = validate_setup(await asyncio.wait_for(websocket.receive_json(), IDLE_TIMEOUT))
+        input_format = setup.get("input_format", "png")
+        timing.input_format = input_format
         combined = setup["version"] in (2, 3)
         multiplier = setup.get("interpolation_multiplier", 2) if setup.get("enable_frame_interpolation", False) else 1
         output_count = (setup["frame_count"] - 1) * multiplier + 1
@@ -928,7 +951,7 @@ async def enhancement_socket(websocket: WebSocket):
         processing_size = _processing_size(setup)
         reduced = (min(setup["width"], processing_size[0]), min(setup["height"], processing_size[1]))
         timing.log(f"setup v={setup['version']} input={setup['width']}x{setup['height']} "
-                   f"output={setup['target_width']}x{setup['target_height']} channels={setup['channels']} "
+                   f"output={setup['target_width']}x{setup['target_height']} channels={setup['channels']} input_format={input_format} "
                    f"expected={setup['frame_count']}/{output_count} vsr={reduced != processing_size} "
                    f"vsr_quality={setup.get('vsr_quality', 4)} nr={setup.get('enable_neural_rendering', True)} "
                    f"nr_passes={setup.get('parameters', {}).get('nr_passes', 1)} interp={multiplier}")
@@ -939,7 +962,8 @@ async def enhancement_socket(websocket: WebSocket):
                        f"crop={setup.get('downscale_crop', 'disabled')}")
         use_interpolation = combined and setup.get("enable_frame_interpolation", False) and setup["frame_count"] > 1
         use_split_neural = setup.get("enable_neural_rendering", True) and DLSSFrameSession is RemoteFrameSession
-        names = ["receive", "decode", "pack", "vsr", "unpack", "flow"]
+        prepare_queue_name = "raw_prepare" if input_format == "raw" else "decode"
+        names = ["receive", prepare_queue_name, "pack", "vsr", "unpack", "flow"]
         if use_split_neural:
             names.extend(("neural_prepare", "neural_evaluate"))
         names.append("neural")
@@ -951,12 +975,14 @@ async def enhancement_socket(websocket: WebSocket):
         names.append("encode")
         queues = [_MeasuredQueue(name, queue_totals) for name in names]
         by_name = {queue.name: queue for queue in queues}
-        incoming, prepared = by_name["receive"], by_name["decode"]
+        incoming, prepared = by_name["receive"], by_name[prepare_queue_name]
         packed_queue, vsr_queue = by_name["pack"], by_name["vsr"]
         unpacked_queue, flow_queue, neural_queue = by_name["unpack"], by_name["flow"], by_name["neural"]
         interpolation_queue, encoded_queue = by_name["interpolation"], by_name["encode"]
         opened = asyncio.Event()
         max_png_bytes = setup["width"] * setup["height"] * 8 + 1024 * 1024
+        raw_bytes = setup["width"] * setup["height"] * setup["channels"]
+        prepare_workers = 1 if input_format == "raw" else _PNG_DECODE_WORKERS
         budget = _FrameBudget(setup, multiplier)
         timing.log(f"receive_budget frame_limit={budget.frame_limit} per_frame_bytes={budget.per_frame_bytes} "
                    f"history_bytes={budget.history_bytes} estimated_limit_bytes={budget.limit_bytes if budget.limit_bytes is not None else 'natural_no_global_ceiling'} native_scratch=excluded")
@@ -968,8 +994,9 @@ async def enhancement_socket(websocket: WebSocket):
                     if not isinstance(header, dict) or header.get("type") != "frame" or header.get("index") != index:
                         raise ValueError("Expected the next numbered frame.")
                     size = header.get("bytes")
-                    if isinstance(size, bool) or not isinstance(size, int) or not 0 < size <= max_png_bytes:
-                        raise ValueError("Invalid PNG payload length.")
+                    if (isinstance(size, bool) or not isinstance(size, int) or
+                            (size != raw_bytes if input_format == "raw" else not 0 < size <= max_png_bytes)):
+                        raise ValueError(f"Invalid {input_format.upper()} payload length.")
                     # Reserve the entire origin's working-set allowance before reading
                     # payload bytes, avoiding double charges between later stages.
                     await budget.acquire()
@@ -981,7 +1008,7 @@ async def enhancement_socket(websocket: WebSocket):
                         while len(data) < size:
                             chunk = await asyncio.wait_for(websocket.receive_bytes(), timeout)
                             if not chunk or len(chunk) > CHUNK_BYTES or len(data) + len(chunk) > size:
-                                raise ValueError("Invalid PNG chunk length.")
+                                raise ValueError(f"Invalid {input_format.upper()} chunk length.")
                             data.extend(chunk)
                             timing.input_bytes += len(chunk)
                         timing.received += 1
@@ -1131,7 +1158,7 @@ async def enhancement_socket(websocket: WebSocket):
             peak = 0
             try:
                 while pending or not ended:
-                    if not ended and len(pending) < _PNG_DECODE_WORKERS and incoming_task is None:
+                    if not ended and len(pending) < prepare_workers and incoming_task is None:
                         async def receive_one():
                             started = time.perf_counter()
                             item = await next_item(incoming, receiver)
@@ -1152,7 +1179,8 @@ async def enhancement_socket(websocket: WebSocket):
                             index, value = item
                             # The pending entry owns this origin until its ordered handoff.
                             try:
-                                future = asyncio.get_running_loop().run_in_executor(cpu_executor, stream.decode_prepare, value)
+                                prepare = stream.raw_prepare if input_format == "raw" else stream.decode_prepare
+                                future = asyncio.get_running_loop().run_in_executor(cpu_executor, prepare, value)
                             except BaseException:
                                 budget.release()
                                 raise
@@ -1187,7 +1215,8 @@ async def enhancement_socket(websocket: WebSocket):
                         with suppress(BaseException):
                             await asyncio.shield(future)
                         budget.release()
-                timing.log(f"png_decode_pool workers={_PNG_DECODE_WORKERS} window={_PNG_DECODE_WORKERS} peak_jobs={peak}")
+                timing.log(f"{'raw_prepare' if input_format == 'raw' else 'png_decode'}_pool "
+                           f"workers={prepare_workers} window={prepare_workers} peak_jobs={peak}")
 
         async def encode_frames():
             """Emit each encoded frame as soon as it is ready, keeping one origin credit."""
@@ -1410,7 +1439,8 @@ async def enhancement_socket(websocket: WebSocket):
             timing.stages["queue"] = (1, elapsed, elapsed)
             timing.queue_finished = True
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal")
-            cpu_executor = ThreadPoolExecutor(max_workers=_PNG_DECODE_WORKERS, thread_name_prefix="vts-temporal-decode")
+            cpu_executor = ThreadPoolExecutor(max_workers=prepare_workers,
+                thread_name_prefix="vts-temporal-raw-prepare" if input_format == "raw" else "vts-temporal-decode")
             encode_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-encode")
             if direct is not None and direct.format == "jpg":
                 jpeg_executor = ThreadPoolExecutor(max_workers=_DIRECT_JPEG_WORKERS, thread_name_prefix="vts-jpeg-prepare")
@@ -1496,6 +1526,8 @@ async def enhancement_socket(websocket: WebSocket):
                 ready = dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
                     output_count=output_count, width=setup["target_width"], height=setup["target_height"],
                     channels=setup["channels"])
+                if "input_format" in setup:
+                    ready["input_format"] = input_format
                 if setup.get("downscale_after_merserk", False):
                     ready["downscale_after_merserk"] = True
                 if "frame_limit" in setup:
