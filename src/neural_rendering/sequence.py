@@ -35,6 +35,7 @@ from ..frame_interpolation.guides import Guide, PreparedGuide, EstimatedGuide
 
 CHUNK_BYTES = 256 * 1024
 IDLE_TIMEOUT = 120
+_PNG_DECODE_WORKERS = 4
 _FINAL_RESIZE_WORKERS = 4
 _DIRECT_JPEG_WORKERS = 3
 _DIRECT_JPEG_WINDOW = 4
@@ -1123,13 +1124,14 @@ async def enhancement_socket(websocket: WebSocket):
                 timing.log(f"final_resize_pool workers={_FINAL_RESIZE_WORKERS} window={_FINAL_RESIZE_WORKERS} peak_jobs={peak}")
 
         async def decode_frames():
-            """Decode at most two origins concurrently and hand them off in order."""
+            """Decode origins concurrently and hand them off in order."""
             pending = deque()
             incoming_task = None
             ended = False
+            peak = 0
             try:
                 while pending or not ended:
-                    if not ended and len(pending) < 2 and incoming_task is None:
+                    if not ended and len(pending) < _PNG_DECODE_WORKERS and incoming_task is None:
                         async def receive_one():
                             started = time.perf_counter()
                             item = await next_item(incoming, receiver)
@@ -1155,6 +1157,7 @@ async def enhancement_socket(websocket: WebSocket):
                                 budget.release()
                                 raise
                             pending.append((index, future))
+                            peak = max(peak, len(pending))
                             del item, value
                     if pending and pending[0][1].done():
                         index, future = pending[0]
@@ -1184,6 +1187,7 @@ async def enhancement_socket(websocket: WebSocket):
                         with suppress(BaseException):
                             await asyncio.shield(future)
                         budget.release()
+                timing.log(f"png_decode_pool workers={_PNG_DECODE_WORKERS} window={_PNG_DECODE_WORKERS} peak_jobs={peak}")
 
         async def encode_frames():
             """Emit each encoded frame as soon as it is ready, keeping one origin credit."""
@@ -1406,7 +1410,7 @@ async def enhancement_socket(websocket: WebSocket):
             timing.stages["queue"] = (1, elapsed, elapsed)
             timing.queue_finished = True
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal")
-            cpu_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vts-temporal-decode")
+            cpu_executor = ThreadPoolExecutor(max_workers=_PNG_DECODE_WORKERS, thread_name_prefix="vts-temporal-decode")
             encode_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-encode")
             if direct is not None and direct.format == "jpg":
                 jpeg_executor = ThreadPoolExecutor(max_workers=_DIRECT_JPEG_WORKERS, thread_name_prefix="vts-jpeg-prepare")

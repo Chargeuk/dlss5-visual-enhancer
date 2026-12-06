@@ -592,6 +592,51 @@ class SocketTests(unittest.TestCase):
                     self.assertTrue(any('final_resize_pool workers=4 window=4 peak_jobs=4' in call.args[1]
                                         for call in log.call_args_list))
 
+    def test_four_decode_workers_overlap_and_preserve_order(self):
+        payloads = [png((20 + index, 60, 70, 180)) for index in range(4)]
+        class DecodeSequence(FakeSequence):
+            entered_jobs = [threading.Event() for _ in range(4)]
+            release_jobs = [threading.Event() for _ in range(4)]
+            finished_jobs = [threading.Event() for _ in range(4)]
+            def decode_prepare(self, data):
+                index = payloads.index(bytes(data))
+                self.entered_jobs[index].set()
+                if not self.release_jobs[index].wait(10): raise RuntimeError('decode test timeout')
+                self.finished_jobs[index].set()
+                return data
+        class ObservedBudget(module._FrameBudget):
+            instances = []
+            def __init__(self, *args):
+                super().__init__(*args); self.instances.append(self)
+        with patch.object(module, 'EnhancementSequence', DecodeSequence), \
+             patch.object(module, '_FrameBudget', ObservedBudget), \
+             patch.object(module.app_log, 'info') as log:
+            try:
+                with self.connect() as socket:
+                    socket.send_json(dict(self.setup, frame_count=4, frame_limit=4))
+                    socket.receive_json()
+                    for index, payload in enumerate(payloads):
+                        socket.send_json(dict(type='frame', index=index, bytes=len(payload)))
+                        socket.send_bytes(payload)
+                    for event in DecodeSequence.entered_jobs:
+                        self.assertTrue(event.wait(5), 'four decode jobs did not overlap')
+                    self.assertEqual(ObservedBudget.instances[-1].frames, 4)
+                    for index in (3, 2, 1, 0):
+                        DecodeSequence.release_jobs[index].set()
+                        self.assertTrue(DecodeSequence.finished_jobs[index].wait(5))
+                    for index in range(4):
+                        self.assertEqual(socket.receive_json()['index'], index)
+                        self.assertEqual(socket.receive_bytes(), payloads[index])
+                    socket.send_json(dict(type='end'))
+                    self.assertEqual(socket.receive_json()['type'], 'done')
+            finally:
+                for event in DecodeSequence.release_jobs: event.set()
+            self.assertTrue(DecodeSequence.instances[-1].closed.wait(5))
+            self.assertEqual(ObservedBudget.instances[-1].frames, 0)
+            self.assertLessEqual(ObservedBudget.instances[-1].peak_frames, 4)
+            self.assertTrue(any('png_decode_pool workers=4 window=4 peak_jobs=4' in call.args[1]
+                                for call in log.call_args_list))
+
     def test_ordered_decode_overlaps_slow_processing_and_failure_releases_credits(self):
         class DecodeSequence(FakeSequence):
             release=threading.Event()
