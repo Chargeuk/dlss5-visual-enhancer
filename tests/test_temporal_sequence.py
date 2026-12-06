@@ -528,6 +528,70 @@ class SocketTests(unittest.TestCase):
                     self.assertEqual(ObservedBudget.instances[-1].frames,0)
                     self.assertLessEqual(ObservedBudget.instances[-1].peak_frames,2)
 
+    def test_final_resize_four_workers_order_and_failure_cleanup(self):
+        class ResizeSequence(FakeSequence):
+            def final_resize(self, value, index):
+                self.entered_jobs[index].set()
+                if not self.release_jobs[index].wait(10): raise RuntimeError('resize test timeout')
+                self.finished_jobs[index].set()
+                if self.fail_resize and index == 0: raise RuntimeError('resize test failure')
+                return value
+        class ObservedBudget(module._FrameBudget):
+            instances = []
+            def __init__(self, *args):
+                super().__init__(*args); self.instances.append(self)
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                FakeSequence.instances = []; ObservedBudget.instances = []
+                ResizeSequence.entered_jobs = [threading.Event() for _ in range(4)]
+                ResizeSequence.release_jobs = [threading.Event() for _ in range(4)]
+                ResizeSequence.finished_jobs = [threading.Event() for _ in range(4)]
+                ResizeSequence.fail_resize = fail
+                with patch.object(module, 'EnhancementSequence', ResizeSequence), \
+                     patch.object(module, '_FrameBudget', ObservedBudget), \
+                     patch.object(module.app_log, 'info') as log:
+                    try:
+                        with self.connect() as socket:
+                            socket.send_json(dict(self.setup, frame_count=4, frame_limit=4,
+                                                  target_width=64, target_height=48,
+                                                  downscale_after_merserk=True))
+                            socket.receive_json()
+                            payloads = [png((20 + index, 60, 70, 180)) for index in range(4)]
+                            for index, payload in enumerate(payloads):
+                                socket.send_json(dict(type='frame', index=index, bytes=len(payload)))
+                                socket.send_bytes(payload)
+                            for event in ResizeSequence.entered_jobs:
+                                self.assertTrue(event.wait(5), 'four resize jobs did not overlap')
+                            self.assertEqual(ObservedBudget.instances[-1].frames, 4)
+                            if fail:
+                                ResizeSequence.release_jobs[0].set()
+                                self.assertTrue(ResizeSequence.instances[-1].controller.cancel.wait(5))
+                                self.assertFalse(ResizeSequence.instances[-1].closed.is_set())
+                                self.assertIn(ObservedBudget.instances[-1].frames, (3, 4))
+                                order = (3, 2, 1)
+                            else:
+                                order = (3, 2, 1, 0)
+                            for index in order:
+                                ResizeSequence.release_jobs[index].set()
+                                self.assertTrue(ResizeSequence.finished_jobs[index].wait(5))
+                            if fail:
+                                message = socket.receive_json()
+                                self.assertEqual(message['type'], 'error')
+                                self.assertIn('resize test failure', message['message'])
+                            else:
+                                for index in range(4):
+                                    self.assertEqual(socket.receive_json()['index'], index)
+                                    self.assertEqual(socket.receive_bytes(), payloads[index])
+                                socket.send_json(dict(type='end'))
+                                self.assertEqual(socket.receive_json()['type'], 'done')
+                    finally:
+                        for event in ResizeSequence.release_jobs: event.set()
+                    self.assertTrue(ResizeSequence.instances[-1].closed.wait(5))
+                    self.assertEqual(ObservedBudget.instances[-1].frames, 0)
+                    self.assertLessEqual(ObservedBudget.instances[-1].peak_frames, 4)
+                    self.assertTrue(any('final_resize_pool workers=4 window=4 peak_jobs=4' in call.args[1]
+                                        for call in log.call_args_list))
+
     def test_ordered_decode_overlaps_slow_processing_and_failure_releases_credits(self):
         class DecodeSequence(FakeSequence):
             release=threading.Event()

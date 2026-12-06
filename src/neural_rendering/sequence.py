@@ -35,6 +35,7 @@ from ..frame_interpolation.guides import Guide, PreparedGuide, EstimatedGuide
 
 CHUNK_BYTES = 256 * 1024
 IDLE_TIMEOUT = 120
+_FINAL_RESIZE_WORKERS = 4
 _DIRECT_JPEG_WORKERS = 3
 _DIRECT_JPEG_WINDOW = 4
 NEURAL_PARAMETERS = {
@@ -1063,6 +1064,64 @@ async def enhancement_socket(websocket: WebSocket):
                 if owned:
                     budget.release()
 
+        async def resize_frames(source, producer, destination, owner):
+            """Resize up to four origins concurrently, handing them off in order."""
+            pending = deque()
+            incoming_task = None
+            ended = False
+            peak = 0
+            try:
+                while pending or not ended:
+                    if not ended and len(pending) < _FINAL_RESIZE_WORKERS and incoming_task is None:
+                        incoming_task = asyncio.create_task(next_item(source, producer))
+                    waiting = ([incoming_task] if incoming_task is not None else [])
+                    if pending:
+                        waiting.append(pending[0][1])
+                    done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                    if incoming_task is not None and incoming_task in done:
+                        item = incoming_task.result()
+                        incoming_task = None
+                        if item is None:
+                            ended = True
+                        else:
+                            index, value = item
+                            # Each pending origin retains its credit until ordered handoff.
+                            try:
+                                future = asyncio.get_running_loop().run_in_executor(owner, stream.final_resize, value, index)
+                            except BaseException:
+                                budget.release()
+                                raise
+                            pending.append((index, future))
+                            peak = max(peak, len(pending))
+                            del item, value
+                    if pending and pending[0][1].done():
+                        index, future = pending[0]
+                        result = future.result()
+                        await destination.put((index, result))
+                        pending.popleft()
+                        del result, future
+                await destination.put(None)
+            except BaseException as exc:
+                if not isinstance(exc, asyncio.CancelledError) and not any(exc is prior for prior in failures):
+                    failures.append(exc)
+                controller.stop()
+                raise
+            finally:
+                # Native resize work cannot be cancelled; settle it before releasing credits.
+                with anyio.CancelScope(shield=True):
+                    if incoming_task is not None:
+                        if not incoming_task.done():
+                            incoming_task.cancel()
+                        with suppress(BaseException):
+                            item = await incoming_task
+                            if item is not None:
+                                budget.release()
+                    for _, future in pending:
+                        with suppress(BaseException):
+                            await asyncio.shield(future)
+                        budget.release()
+                timing.log(f"final_resize_pool workers={_FINAL_RESIZE_WORKERS} window={_FINAL_RESIZE_WORKERS} peak_jobs={peak}")
+
         async def decode_frames():
             """Decode at most two origins concurrently and hand them off in order."""
             pending = deque()
@@ -1422,10 +1481,10 @@ async def enhancement_socket(websocket: WebSocket):
                         stream.run_interpolation, interpolation_executor))
                     pipeline_tasks.append(interpolator)
                 if setup.get("downscale_after_merserk", False):
-                    resize_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-final-resize")
+                    resize_executor = ThreadPoolExecutor(max_workers=_FINAL_RESIZE_WORKERS, thread_name_prefix="vts-final-resize")
                     extra_executors.append(resize_executor)
-                    resizer = asyncio.create_task(stage_frames(interpolation_queue, interpolator, by_name["final_resize"],
-                        stream.final_resize, resize_executor))
+                    resizer = asyncio.create_task(resize_frames(interpolation_queue, interpolator, by_name["final_resize"],
+                        resize_executor))
                     pipeline_tasks.append(resizer)
                     interpolation_queue, interpolator = by_name["final_resize"], resizer
                 encoder = asyncio.create_task(encode_jpeg_frames() if jpeg_executor is not None else encode_frames())
