@@ -19,6 +19,11 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..core import app_log
 from ..core.gpu_selection import resolve_runtime_ai_gpu
+from ..core.iterations import validate_iterations
+from .image.batch import _validate_options as validate_image_options, convert_images
+from .image.models import ImageConversionOptions, NO_SAVE
+from ..upscale.image.models import ImageUpscaleOptions
+from ..upscale.image.processor import upscale_image
 from ..core.jobs import Cancelled, JobController, queued_socket_job
 from ..core.runtime import DLSSFrameSession, prepare_runtime, resolve_native_settings, resolve_upscaling_mode, verify_feature_18
 from ..core.neural_worker import WorkerLost, RECOVERY_CODE, RemoteFrameSession, FrameTicket
@@ -318,7 +323,7 @@ def validate_setup(value):
     allowed = {"version", "width", "height", "target_width", "target_height", "frame_count",
                "channels", "enable_neural_rendering", "vsr_quality", "parameters", "timeout_seconds", "queue_status",
                "enable_frame_interpolation", "interpolation_multiplier", "gpu_stabilization", "gpu_interpolation_motion", "frame_limit",
-               "downscale_after_merserk", "downscale_crop", "input_format", "upload_chunk_bytes"}
+               "downscale_after_merserk", "downscale_crop", "input_format", "upload_chunk_bytes", "independent_iterations"}
     if value["version"] == 3:
         allowed.add("direct_output")
         if "direct_output" not in value:
@@ -379,14 +384,27 @@ def validate_setup(value):
     quality = value.get("vsr_quality", 4)
     if isinstance(quality, bool) or not isinstance(quality, int) or not 1 <= quality <= 4:
         raise ValueError("vsr_quality must be between 1 and 4.")
+    independent = "independent_iterations" in value
+    if independent:
+        iterations = value["independent_iterations"]
+        if type(iterations) is not int:
+            raise ValueError("independent_iterations must be an integer.")
+        validate_iterations(iterations)
+        if enabled or value.get("gpu_stabilization", False) or value.get("gpu_interpolation_motion", False):
+            raise ValueError("Independent frames cannot use interpolation or GPU temporal processing.")
     params = value.get("parameters", {})
-    if not isinstance(params, dict) or params.keys() - NEURAL_PARAMETERS:
+    allowed_params = (NEURAL_PARAMETERS - {"shimmer_suppression"}) | {"nr_gpu_mode"} if independent else NEURAL_PARAMETERS
+    if not isinstance(params, dict) or params.keys() - allowed_params:
         raise ValueError("Unknown neural controls; outer iterations and HDR are not supported.")
     if value.get("enable_neural_rendering", True):
         sizes = processing
         if min(sizes) < 64 or max(sizes) > 7680 or min(sizes) > 4320:
             raise ValueError("Neural output must be at least 64 per side and fit within 7680 by 4320 (either orientation).")
-        resolve_native_settings(ConversionOptions(**params))
+        if independent:
+            validate_image_options(ImageConversionOptions(iterations=value["independent_iterations"],
+                target_width=processing[0], target_height=processing[1], output_format=NO_SAVE, **params))
+        else:
+            resolve_native_settings(ConversionOptions(**params))
     elif params:
         raise ValueError("Neural controls require neural rendering to be enabled.")
     return value
@@ -922,6 +940,57 @@ class CombinedEnhancementSequence(EnhancementSequence):
             self.stats["output_frames"] = self.output_frames
 
 
+class IndependentEnhancementSequence(EnhancementSequence):
+    """Apply the still-image pipeline under the socket's existing GPU lease."""
+    def open_vsr(self):
+        self.gpu_uuid = processing_gpu_settings()[0]
+
+    def open_neural(self):
+        # Each still operation owns and closes its own VSR and neural sessions.
+        pass
+
+    def run_neural(self, value, index):
+        if self.controller.cancel.is_set():
+            raise Cancelled("Sequence stopped.")
+        if index != self.next_index:
+            raise ValueError("Input frames must arrive once, in sequence.")
+        rgba = value[0]
+        current = Image.fromarray(rgba if self.setup["channels"] == 4 else rgba[..., :3])
+        try:
+            def receive(image, _name):
+                nonlocal current
+                replacement = image.copy()
+                current.close()
+                current = replacement
+
+            if current.size != self.target:
+                options = ImageUpscaleOptions(ai_gpu_uuid=self.gpu_uuid,
+                    vsr_quality=self.setup.get("vsr_quality", 4), size_mode="Custom dimensions",
+                    width=self.target[0], height=self.target[1], aspect_lock=False, output_format=NO_SAVE)
+                upscale_image(current, options, controller=self.controller, generate_previews=False,
+                              on_image=receive, _owns_slot=True)
+            if self.setup.get("enable_neural_rendering", True):
+                options = ImageConversionOptions(ai_gpu_uuid=self.gpu_uuid, output_format=NO_SAVE,
+                    target_width=self.target[0], target_height=self.target[1],
+                    iterations=self.setup["independent_iterations"], **self.setup.get("parameters", {}))
+                result = convert_images([current], options, controller=self.controller,
+                    generate_previews=False, create_zip=False, on_image=receive, _owns_slot=True)
+                if not result.successes:
+                    raise RuntimeError(result.failures[0].error if result.failures else "Image rendering was cancelled.")
+            if self.controller.cancel.is_set():
+                raise Cancelled("Sequence stopped.")
+            with current.convert("RGBA") as output:
+                pixels = np.array(output, dtype=np.uint8)
+            self.next_index += 1
+            return pixels, False
+        finally:
+            current.close()
+
+    def run_interpolation(self, value, index):
+        rgba, cut = value
+        return ([rgba] if self.setup["version"] in (2, 3) else rgba), cut
+
+
 async def enhancement_socket(websocket: WebSocket):
     await websocket.accept()
     controller = JobController()
@@ -967,7 +1036,8 @@ async def enhancement_socket(websocket: WebSocket):
                        f"final={setup['target_width']}x{setup['target_height']} "
                        f"crop={setup.get('downscale_crop', 'disabled')}")
         use_interpolation = combined and setup.get("enable_frame_interpolation", False) and setup["frame_count"] > 1
-        use_split_neural = setup.get("enable_neural_rendering", True) and DLSSFrameSession is RemoteFrameSession
+        use_split_neural = ("independent_iterations" not in setup and setup.get("enable_neural_rendering", True)
+                            and DLSSFrameSession is RemoteFrameSession)
         prepare_queue_name = "raw_prepare" if input_format == "raw" else "decode"
         names = ["receive", prepare_queue_name, "pack", "vsr", "unpack", "flow"]
         if use_split_neural:
@@ -1463,7 +1533,9 @@ async def enhancement_socket(websocket: WebSocket):
             if use_interpolation:
                 interpolation_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-interpolation")
                 interpolation_prepare_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vts-temporal-interpolation-guide")
-            stream = CombinedEnhancementSequence(setup, controller) if combined else EnhancementSequence(setup, controller)
+            stream_type = (IndependentEnhancementSequence if "independent_iterations" in setup else
+                           CombinedEnhancementSequence if combined else EnhancementSequence)
+            stream = stream_type(setup, controller)
             stream.timings = timing
             stream._socket_pipeline = True
             try:
@@ -1533,6 +1605,8 @@ async def enhancement_socket(websocket: WebSocket):
                 ready = dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
                     output_count=output_count, width=setup["target_width"], height=setup["target_height"],
                     channels=setup["channels"])
+                if "independent_iterations" in setup:
+                    ready["independent_iterations"] = setup["independent_iterations"]
                 if "upload_chunk_bytes" in setup:
                     ready["upload_chunk_bytes"] = upload_chunk_bytes
                 if "input_format" in setup:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -232,7 +232,7 @@ def convert_images(
     *, output_dir: str | os.PathLike[str] | None = None,
     controller: JobController | None = None,
     on_item_update: Callable[[BatchItemUpdate], None] | None = None,
-    generate_previews: bool = True, create_zip: bool = True, on_image=None,
+    generate_previews: bool = True, create_zip: bool = True, on_image=None, _owns_slot: bool = False,
 ) -> ImageBatchResult:
     options = _validate_options(replace(options) if options else ImageConversionOptions())
     sources = list(input_paths)
@@ -275,7 +275,7 @@ def convert_images(
                 destination / f"DLSS5_IMAGE_BATCH_{stamp}.zip", controller,
             )
         with (
-            active_job(controller),
+            nullcontext(controller) if _owns_slot else active_job(controller),
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="dlss5-image-decode") as decoder,
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="dlss5-image-output") as output_worker,
         ):
