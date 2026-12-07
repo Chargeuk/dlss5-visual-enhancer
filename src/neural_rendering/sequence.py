@@ -34,6 +34,7 @@ from ..frame_interpolation.processor import PreparedFrame, TimedFrame
 from ..frame_interpolation.guides import Guide, PreparedGuide, EstimatedGuide
 
 CHUNK_BYTES = 256 * 1024
+MAX_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024
 IDLE_TIMEOUT = 120
 _PNG_DECODE_WORKERS = 4
 _FINAL_RESIZE_WORKERS = 4
@@ -317,7 +318,7 @@ def validate_setup(value):
     allowed = {"version", "width", "height", "target_width", "target_height", "frame_count",
                "channels", "enable_neural_rendering", "vsr_quality", "parameters", "timeout_seconds", "queue_status",
                "enable_frame_interpolation", "interpolation_multiplier", "gpu_stabilization", "gpu_interpolation_motion", "frame_limit",
-               "downscale_after_merserk", "downscale_crop", "input_format"}
+               "downscale_after_merserk", "downscale_crop", "input_format", "upload_chunk_bytes"}
     if value["version"] == 3:
         allowed.add("direct_output")
         if "direct_output" not in value:
@@ -326,6 +327,9 @@ def validate_setup(value):
         raise ValueError("Unknown sequence settings.")
     if value.get("input_format", "png") not in ("png", "raw"):
         raise ValueError("input_format must be png or raw.")
+    upload_chunk_bytes = value.get("upload_chunk_bytes", CHUNK_BYTES)
+    if isinstance(upload_chunk_bytes, bool) or not isinstance(upload_chunk_bytes, int) or not 1 <= upload_chunk_bytes <= MAX_UPLOAD_CHUNK_BYTES:
+        raise ValueError(f"upload_chunk_bytes must be an integer from 1 to {MAX_UPLOAD_CHUNK_BYTES}.")
     frame_limit = value.get("frame_limit", _FrameBudget.DEFAULT_FRAME_LIMIT)
     if isinstance(frame_limit, bool) or not isinstance(frame_limit, int) or frame_limit < 0:
         raise ValueError("frame_limit must be a nonnegative integer.")
@@ -936,6 +940,7 @@ async def enhancement_socket(websocket: WebSocket):
     try:
         setup = validate_setup(await asyncio.wait_for(websocket.receive_json(), IDLE_TIMEOUT))
         input_format = setup.get("input_format", "png")
+        upload_chunk_bytes = setup.get("upload_chunk_bytes", CHUNK_BYTES)
         timing.input_format = input_format
         combined = setup["version"] in (2, 3)
         multiplier = setup.get("interpolation_multiplier", 2) if setup.get("enable_frame_interpolation", False) else 1
@@ -954,7 +959,8 @@ async def enhancement_socket(websocket: WebSocket):
                    f"output={setup['target_width']}x{setup['target_height']} channels={setup['channels']} input_format={input_format} "
                    f"expected={setup['frame_count']}/{output_count} vsr={reduced != processing_size} "
                    f"vsr_quality={setup.get('vsr_quality', 4)} nr={setup.get('enable_neural_rendering', True)} "
-                   f"nr_passes={setup.get('parameters', {}).get('nr_passes', 1)} interp={multiplier}")
+                   f"nr_passes={setup.get('parameters', {}).get('nr_passes', 1)} interp={multiplier} "
+                   f"upload_chunk_bytes={upload_chunk_bytes}")
         if setup.get("downscale_after_merserk", False):
             timing.log(f"final_resize_geometry source={setup['width']}x{setup['height']} "
                        f"processing={processing_size[0]}x{processing_size[1]} "
@@ -1007,7 +1013,8 @@ async def enhancement_socket(websocket: WebSocket):
                         data = bytearray()
                         while len(data) < size:
                             chunk = await asyncio.wait_for(websocket.receive_bytes(), timeout)
-                            if not chunk or len(chunk) > CHUNK_BYTES or len(data) + len(chunk) > size:
+                            # The upload cap is negotiated independently from output chunking.
+                            if not chunk or len(chunk) > upload_chunk_bytes or len(data) + len(chunk) > size:
                                 raise ValueError(f"Invalid {input_format.upper()} chunk length.")
                             data.extend(chunk)
                             timing.input_bytes += len(chunk)
@@ -1526,6 +1533,8 @@ async def enhancement_socket(websocket: WebSocket):
                 ready = dict(type="ready", version=setup["version"], chunk_bytes=CHUNK_BYTES,
                     output_count=output_count, width=setup["target_width"], height=setup["target_height"],
                     channels=setup["channels"])
+                if "upload_chunk_bytes" in setup:
+                    ready["upload_chunk_bytes"] = upload_chunk_bytes
                 if "input_format" in setup:
                     ready["input_format"] = input_format
                 if setup.get("downscale_after_merserk", False):

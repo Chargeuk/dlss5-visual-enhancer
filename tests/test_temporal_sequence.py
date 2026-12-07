@@ -96,6 +96,78 @@ class ProcessingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'channels'):
             module.validate_setup(dict(self.setup, input_format='raw', channels=3.0))
 
+    def test_upload_chunk_size_validation(self):
+        for version in (1, 2, 3):
+            base = dict(self.setup, version=version)
+            if version == 3:
+                base['direct_output'] = {}
+            self.assertNotIn('upload_chunk_bytes', module.validate_setup(base))
+            for size in (1, module.CHUNK_BYTES, module.MAX_UPLOAD_CHUNK_BYTES):
+                self.assertEqual(module.validate_setup(dict(base, upload_chunk_bytes=size))['upload_chunk_bytes'], size)
+            for bad in (True, False, 0, -1, module.MAX_UPLOAD_CHUNK_BYTES + 1, 1.5, '1024', None):
+                with self.subTest(version=version, value=bad), self.assertRaisesRegex(ValueError, 'upload_chunk_bytes'):
+                    module.validate_setup(dict(base, upload_chunk_bytes=bad))
+
+    def test_negotiated_upload_chunks_for_png_and_raw(self):
+        app = Starlette(routes=[WebSocketRoute('/vts/enhance_sequence', module.enhancement_socket)])
+        pixels = np.random.default_rng(123).integers(0, 256, (300, 300, 4), dtype=np.uint8)
+        with Image.fromarray(pixels) as image, io.BytesIO() as output:
+            image.save(output, format='PNG')
+            png_data = output.getvalue()
+        for fmt, data in (('png', png_data), ('raw', pixels.tobytes())):
+            self.assertGreater(len(data), module.CHUNK_BYTES)
+            setup = dict(self.setup, width=300, height=300, target_width=300, target_height=300,
+                         frame_count=1, enable_neural_rendering=False, parameters={}, input_format=fmt,
+                         upload_chunk_bytes=len(data))
+            with self.subTest(format=fmt), TestClient(app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+                socket.send_json(setup)
+                ready = socket.receive_json()
+                self.assertEqual(ready['upload_chunk_bytes'], len(data))
+                self.assertEqual(ready['chunk_bytes'], module.CHUNK_BYTES)
+                socket.send_json(dict(type='frame', index=0, bytes=len(data)))
+                socket.send_bytes(data)
+                header = socket.receive_json()
+                self.assertEqual(header['type'], 'enhanced')
+                received = bytearray()
+                while len(received) < header['bytes']:
+                    part = socket.receive_bytes()
+                    self.assertLessEqual(len(part), module.CHUNK_BYTES)
+                    received.extend(part)
+                with Image.open(io.BytesIO(received)) as result:
+                    np.testing.assert_array_equal(np.asarray(result), pixels)
+                socket.send_json(dict(type='end'))
+                self.assertEqual(socket.receive_json()['type'], 'done')
+
+    def test_upload_chunk_limit_and_payload_overrun_rejected(self):
+        app = Starlette(routes=[WebSocketRoute('/vts/enhance_sequence', module.enhancement_socket)])
+        for fmt in ('png', 'raw'):
+            for case in ('default', 'negotiated', 'overrun', 'empty'):
+                setup = dict(self.setup, width=300, height=300, target_width=300, target_height=300,
+                             frame_count=1, enable_neural_rendering=False, parameters={}, input_format=fmt)
+                if case != 'default':
+                    setup['upload_chunk_bytes'] = 300000
+                size = 300 * 300 * 4 if fmt == 'raw' else 300000
+                if case == 'default':
+                    chunk = bytes(module.CHUNK_BYTES + 1)
+                elif case == 'negotiated':
+                    chunk = bytes(300001)
+                elif case == 'overrun':
+                    size = 100 if fmt == 'png' else size
+                    chunk = bytes(101) if fmt == 'png' else bytes(300000)
+                else:
+                    chunk = b''
+                with self.subTest(format=fmt, case=case), TestClient(app) as client, client.websocket_connect('/vts/enhance_sequence') as socket:
+                    socket.send_json(setup)
+                    ready = socket.receive_json()
+                    self.assertEqual('upload_chunk_bytes' in ready, case != 'default')
+                    socket.send_json(dict(type='frame', index=0, bytes=size))
+                    socket.send_bytes(chunk)
+                    if case == 'overrun' and fmt == 'raw':
+                        socket.send_bytes(bytes(size - len(chunk) + 1))
+                    error = socket.receive_json()
+                    self.assertEqual(error['type'], 'error')
+                    self.assertIn(fmt.upper() + ' chunk length', error['message'])
+
     def test_raw_socket_order_credits_and_decoder_bypass(self):
         class ObservedBudget(module._FrameBudget):
             instances = []

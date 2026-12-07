@@ -90,6 +90,7 @@ class DirectSequenceTests(unittest.TestCase):
                 stage, token = self.stage()
                 setup = self.setup_direct(stage, token, format=fmt, quality=quality)
                 setup['frame_limit'] = 0
+                setup['upload_chunk_bytes'] = 512 * 1024
                 saved=[]
                 original_save=Image.Image.save
                 def save(image, target, *args, **kwargs):
@@ -107,6 +108,7 @@ class DirectSequenceTests(unittest.TestCase):
                     self.assertEqual((ready['type'],ready['version'],ready['direct_output'],ready['channels']),
                                      ('ready',3,True,4))
                     self.assertEqual(ready['frame_limit'], 0)
+                    self.assertEqual(ready['upload_chunk_bytes'], 512 * 1024)
                     self.frame(socket,0,20)
                     self.assertEqual(socket.receive_json(),dict(type='frame_done',index=0,written=1))
                     self.assertTrue((stage / f'mapped_list_000001_000007.{fmt}').is_file())
